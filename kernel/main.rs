@@ -8,6 +8,11 @@
 //! of its own RX image and RW stack. Scheduling is cooperative: `yield`, send
 //! blocking, receive blocking and exit are the scheduling points.
 //!
+//! SMP: the boot hart starts secondary harts through SBI HSM. Each hart has
+//! its own trap stack, `sscratch` and current-task slot. Kernel state is
+//! protected by one coarse-grained spinlock, which is released while a task
+//! runs in U-mode, so user tasks can execute on different harts in parallel.
+//!
 //! This is a bounded educational/prototype kernel, not POSIX/Linux compatible.
 #![no_std]
 #![no_main]
@@ -16,6 +21,7 @@
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use aista_abi::*;
 
 const PAGE_SIZE: usize = 4096;
@@ -25,6 +31,13 @@ const CAPS_PER_TASK: usize = 8;
 const ARENA_PAGES: usize = 128;
 const CODE_PAGES: usize = 4;
 const STACK_PAGES: usize = 4;
+/// Maximum physical hart ids supported (hart index == physical hart id).
+const MAX_HARTS: usize = 4;
+/// Per-hart kernel trap stack. Must stay in sync with the assembly below.
+const HART_STACK_SIZE: usize = 16384;
+const NO_TASK: usize = usize::MAX;
+const _: () = assert!(HART_STACK_SIZE == 16384);
+const _: () = assert!(MAX_HARTS == 4);
 
 const RAM_BASE: usize = 0x8000_0000;
 /// Sv39 level-2 leaf: identity-map 1 GiB of RAM to S-mode only (U=0, A/D set).
@@ -99,7 +112,68 @@ const EMPTY_TASK: Task = Task {
 };
 
 static mut TASKS: [Task; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
-static mut CURRENT: usize = 0;
+
+/// A single-bit spinlock serializes all kernel critical sections.
+/// It is never held while a task executes in U-mode.
+struct SpinLock {
+    locked: AtomicBool,
+}
+
+impl SpinLock {
+    const fn new() -> Self {
+        Self { locked: AtomicBool::new(false) }
+    }
+
+    #[inline]
+    fn acquire(&self) {
+        loop {
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    fn release(&self) {
+        self.locked.store(false, Ordering::Release);
+    }
+}
+
+static KERNEL_LOCK: SpinLock = SpinLock::new();
+static BOOT_RELEASE: AtomicBool = AtomicBool::new(false);
+static ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// One independent 16 KiB trap stack per hart. `HART_STACKS` must be aligned
+/// to `HART_STACK_SIZE`: the trap vector recovers the hart index from `sp`.
+#[derive(Clone, Copy)]
+#[repr(C, align(16384))]
+struct HartStack([u8; HART_STACK_SIZE]);
+
+#[repr(C, align(16384))]
+struct HartStackSet([HartStack; MAX_HARTS]);
+
+#[no_mangle]
+static mut HART_STACKS: HartStackSet =
+    HartStackSet([HartStack([0; HART_STACK_SIZE]); MAX_HARTS]);
+
+/// The task currently owned by each hart (only accessed under KERNEL_LOCK).
+static mut HART_CURRENT: [usize; MAX_HARTS] = [NO_TASK; MAX_HARTS];
+/// Which harts have actually entered U-mode at least once (for diagnostics).
+static mut HART_USED: [bool; MAX_HARTS] = [false; MAX_HARTS];
+/// Fair round-robin cursor for the next ready task (only under KERNEL_LOCK).
+static mut SCAN_CURSOR: usize = 0;
+
+fn hart_stack_top(hart: usize) -> usize {
+    (addr_of_mut!(HART_STACKS) as *mut HartStackSet as usize)
+        + (hart + 1) * HART_STACK_SIZE
+}
 
 #[derive(Clone, Copy)]
 struct Endpoint {
@@ -119,15 +193,24 @@ static INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/init.bin"
 static ECHO_IMAGE: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/echo.bin"));
 static PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/probe.bin"));
 
-// Entry, trap vector, trap-return path and the shared kernel trap stack.
+// Entry, SMP secondary entry, per-hart trap vector and trap-return path.
 // The frame layout must match `TrapFrame` above (288 bytes, 16-byte aligned).
+// `tp` is a kernel-owned scratch register while in S-mode: trap entry uses it
+// for the hart index, and the old user `tp` is saved/restored in the frame.
 global_asm!(
     r#"
 .section .text.init, "ax"
 .balign 4
 .globl _start
 _start:
-    la sp, kstack_top
+    # a0 = id of the hart OpenSBI booted. Hart index == physical hart id.
+    li t0, 4
+    bgeu a0, t0, 9f
+    la sp, HART_STACKS
+    slli t0, a0, 14
+    add sp, sp, t0
+    li t0, 16384
+    add sp, sp, t0
     la t0, __bss_start
     la t1, __bss_end
 1:
@@ -136,14 +219,35 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+    mv tp, a0
     call kmain
 3:
     j 3b
+9:
+    j 9b
 
 .section .text.trap, "ax"
 .balign 4
+.globl secondary_entry
+secondary_entry:
+    # SBI HSM starts a secondary hart here with a0=hartid, a1=opaque.
+    li t0, 4
+    bgeu a0, t0, 9f
+    la sp, HART_STACKS
+    slli t0, a0, 14
+    add sp, sp, t0
+    li t0, 16384
+    add sp, sp, t0
+    call secondary_main
+1:
+    j 1b
+9:
+    j 9b
+
+.balign 4
 .globl trap_vector
 trap_vector:
+    # sscratch holds this hart's trap-stack top while in U-mode.
     csrrw sp, sscratch, sp
     addi sp, sp, -288
     sd zero, 0(sp)
@@ -179,7 +283,17 @@ trap_vector:
     sd t6, 248(sp)
     csrr t0, sscratch
     sd t0, 16(sp)
-    la t0, kstack_top
+    # HART_STACKS is 16 KiB aligned, each stack is 16 KiB, so the hart index
+    # is simply (sp - HART_STACKS) >> 14. Restore sscratch to this stack top.
+    la t0, HART_STACKS
+    sub t1, sp, t0
+    srli t1, t1, 14
+    mv tp, t1
+    slli t2, t1, 14
+    la t0, HART_STACKS
+    add t0, t0, t2
+    li t2, 16384
+    add t0, t0, t2
     csrw sscratch, t0
     csrr t0, sepc
     sd t0, 256(sp)
@@ -190,6 +304,7 @@ trap_vector:
     csrr t0, stval
     sd t0, 280(sp)
     mv a0, sp
+    mv a1, tp
     call trap_handler
 
 .globl trap_restore
@@ -232,21 +347,38 @@ trap_restore:
     ld t4, 232(sp)
     ld t5, 240(sp)
     ld t6, 248(sp)
-    la sp, kstack_top
+    addi sp, sp, 288
     csrrw sp, sscratch, sp
     sret
 
-.section .bss.stack, "aw", @nobits
-.balign 16
-kstack_bottom:
-    .space 16384
-kstack_top:
+.globl enter_first
+enter_first:
+    # a0 = pointer to the selected task frame, a1 = target hart index.
+    # Copy the frame onto that hart's trap stack, then use the normal return
+    # path. This lets a hart enter U-mode without pretending to have trapped.
+    la t0, HART_STACKS
+    addi t1, a1, 1
+    slli t1, t1, 14
+    add t0, t0, t1
+    addi sp, t0, -288
+    li t1, 36
+    mv t2, sp
+1:
+    ld t3, 0(a0)
+    sd t3, 0(t2)
+    addi a0, a0, 8
+    addi t2, t2, 8
+    addi t1, t1, -1
+    bnez t1, 1b
+    mv a0, sp
+    j trap_restore
 "#
 );
 
 extern "C" {
     fn trap_vector();
-    fn trap_restore(frame: *const TrapFrame) -> !;
+    fn secondary_entry();
+    fn enter_first(frame: *const TrapFrame, hart: usize) -> !;
 }
 
 #[panic_handler]
@@ -791,7 +923,7 @@ fn sys_recv(cur: usize, handle: usize, ptr: usize, nonblocking: bool) -> isize {
     0
 }
 
-fn handle_ecall(cur: usize) {
+fn handle_ecall(cur: usize, hart: usize) {
     let regs = unsafe { (*(addr_of!(TASKS) as *const Task).add(cur)).frame.regs };
     let number = regs[17];
     let a0 = regs[10];
@@ -808,6 +940,7 @@ fn handle_ecall(cur: usize) {
         SYS_SEND => sys_send(cur, a0, a1),
         SYS_RECV => sys_recv(cur, a0, a1, false),
         SYS_NB_RECV => sys_recv(cur, a0, a1, true),
+        SYS_HARTID => hart as isize,
         _ => ERR_NOSYS,
     };
     unsafe {
@@ -819,12 +952,15 @@ fn handle_ecall(cur: usize) {
 // Trap entry, fault isolation and cooperative scheduling.
 // ---------------------------------------------------------------------------
 
-fn finish() -> ! {
+/// Quiescence/shutdown path. Must be called with KERNEL_LOCK held. It only
+/// returns if the SBI shutdown call fails, so the lock is never released here.
+fn finish_locked() -> ! {
     let tasks = addr_of!(TASKS) as *const Task;
     let mut exited = 0usize;
     let mut faulted = 0usize;
     let mut bad = 0usize;
     let mut blocked = 0usize;
+    let used;
     unsafe {
         for i in 0..MAX_TASKS {
             match (*tasks.add(i)).state {
@@ -839,10 +975,13 @@ fn finish() -> ! {
                 _ => {}
             }
         }
+        used = HART_USED.iter().filter(|&&u| u).count();
     }
     if blocked > 0 {
         log(b"AISTA_DEADLOCK blocked=");
         log_dec(blocked as u64);
+        log(b" harts_used=");
+        log_dec(used as u64);
         log(b"\n");
         shutdown();
     }
@@ -852,44 +991,82 @@ fn finish() -> ! {
     log_dec(faulted as u64);
     log(b" status=");
     log_dec(if bad == 0 { 0 } else { 1 });
+    log(b" harts_used=");
+    log_dec(used as u64);
     log(b"\n");
     shutdown();
 }
 
-fn dispatch(cur: usize, frame: *mut TrapFrame) -> *mut TrapFrame {
-    unsafe {
-        let tasks = addr_of_mut!(TASKS) as *mut Task;
-        if (*tasks.add(cur)).state == TaskState::Running {
-            *frame = (*tasks.add(cur)).frame;
-            return frame;
-        }
-        for offset in 1..=MAX_TASKS {
-            let next = (cur + offset) % MAX_TASKS;
-            if (*tasks.add(next)).state == TaskState::Ready {
-                (*tasks.add(next)).state = TaskState::Running;
-                CURRENT = next;
-                switch_address_space((*tasks.add(next)).root);
-                *frame = (*tasks.add(next)).frame;
-                return frame;
-            }
+/// Pick the next Ready task in global round-robin order. The caller must hold
+/// KERNEL_LOCK; the task becomes Running and is owned by `hart`.
+unsafe fn pick_ready_locked(hart: usize) -> Option<usize> {
+    let tasks = addr_of_mut!(TASKS) as *mut Task;
+    for offset in 0..MAX_TASKS {
+        let idx = (SCAN_CURSOR + offset) % MAX_TASKS;
+        if (*tasks.add(idx)).state == TaskState::Ready {
+            SCAN_CURSOR = (idx + 1) % MAX_TASKS;
+            (*tasks.add(idx)).state = TaskState::Running;
+            HART_CURRENT[hart] = idx;
+            HART_USED[hart] = true;
+            return Some(idx);
         }
     }
-    finish();
+    None
 }
 
+/// True when no task is Ready or Running. Remaining Blocked tasks then can
+/// never make progress, because there is no preemptive timer that could wake
+/// them. Must be called with KERNEL_LOCK held.
+unsafe fn system_quiescent_locked() -> bool {
+    let tasks = addr_of!(TASKS) as *const Task;
+    for i in 0..MAX_TASKS {
+        match (*tasks.add(i)).state {
+            TaskState::Ready | TaskState::Running => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Enter the scheduler for a hart that does not currently own a task (boot,
+/// secondary start, or after the hart's previous task blocked/exited/yielded).
+fn start_hart(hart: usize) -> ! {
+    KERNEL_LOCK.acquire();
+    loop {
+        unsafe {
+            if let Some(next) = pick_ready_locked(hart) {
+                let task = &*(addr_of!(TASKS) as *const Task).add(next);
+                switch_address_space(task.root);
+                let frame = addr_of!(task.frame);
+                KERNEL_LOCK.release();
+                enter_first(frame, hart);
+            }
+            if system_quiescent_locked() {
+                finish_locked();
+            }
+        }
+        KERNEL_LOCK.release();
+        core::hint::spin_loop();
+        KERNEL_LOCK.acquire();
+    }
+}
+
+/// Called by the trap vector with KERNEL_LOCK not yet held. It returns either
+/// the same per-hart stack frame to resume the current task, or that frame
+/// filled with the next task's saved state.
 #[no_mangle]
-extern "C" fn trap_handler(frame: *mut TrapFrame) -> *mut TrapFrame {
+extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame {
     unsafe {
-        let cur = CURRENT;
         let tasks = addr_of_mut!(TASKS) as *mut Task;
         let incoming = *frame;
-        (*tasks.add(cur)).frame = incoming;
-        let cause = incoming.scause;
+        KERNEL_LOCK.acquire();
 
         if incoming.sstatus & (1usize << 8) != 0 {
             // An exception taken while already in S-mode is a kernel bug.
-            log(b"aista: S-mode exception cause=");
-            log_hex(cause as u64);
+            log(b"aista: S-mode exception hart=");
+            log_dec(hart as u64);
+            log(b" cause=");
+            log_hex(incoming.scause as u64);
             log(b" sepc=");
             log_hex(incoming.sepc as u64);
             log(b" stval=");
@@ -898,46 +1075,148 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> *mut TrapFrame {
             panic!("S-mode exception");
         }
 
-        if cause == 8 {
-            handle_ecall(cur);
-            // On RISC-V, sepc still points at the ecall instruction; resume at
-            // the following instruction after the syscall completes.
-            (*tasks.add(cur)).frame.sepc = incoming.sepc.wrapping_add(4);
+        let cur = HART_CURRENT[hart];
+        let keep_current;
+        if cur != NO_TASK {
+            let current = &mut *tasks.add(cur);
+            current.frame = incoming;
+            let cause = incoming.scause;
+            if cause == 8 {
+                handle_ecall(cur, hart);
+                // On RISC-V, sepc still points at the ecall instruction; resume at
+                // the following instruction after the syscall completes.
+                (*tasks.add(cur)).frame.sepc = incoming.sepc.wrapping_add(4);
+            } else {
+                // Hardware-enforced fault in U-mode: isolate by killing only the task.
+                (*tasks.add(cur)).state = TaskState::Faulted;
+                log(b"aista: fault task=");
+                log_dec(cur as u64);
+                log(b" cause=");
+                log_dec(cause as u64);
+                log(b" stval=");
+                log_hex(incoming.stval as u64);
+                log(b" pc=");
+                log_hex(incoming.sepc as u64);
+                log(b" hart=");
+                log_dec(hart as u64);
+                log(b"\n");
+            }
+            keep_current = (*tasks.add(cur)).state == TaskState::Running;
+            if !keep_current && HART_CURRENT[hart] == cur {
+                HART_CURRENT[hart] = NO_TASK;
+            }
         } else {
-            // Hardware-enforced fault in U-mode: isolate by killing only the task.
-            (*tasks.add(cur)).state = TaskState::Faulted;
-            log(b"aista: fault task=");
-            log_dec(cur as u64);
+            // A trap with no owned task means the trap path itself is broken.
+            log(b"aista: trap without current task hart=");
+            log_dec(hart as u64);
             log(b" cause=");
-            log_dec(cause as u64);
-            log(b" stval=");
-            log_hex(incoming.stval as u64);
-            log(b" pc=");
+            log_hex(incoming.scause as u64);
+            log(b" sepc=");
             log_hex(incoming.sepc as u64);
             log(b"\n");
+            panic!("trap without current task");
         }
-        dispatch(cur, frame)
+
+        if keep_current {
+            *frame = (*tasks.add(cur)).frame;
+            KERNEL_LOCK.release();
+            return frame;
+        }
+
+        // The old task blocked, yielded, exited, or faulted. Acquire a new one.
+        loop {
+            if let Some(next) = pick_ready_locked(hart) {
+                let task = &mut *tasks.add(next);
+                switch_address_space(task.root);
+                *frame = task.frame;
+                KERNEL_LOCK.release();
+                return frame;
+            }
+            if system_quiescent_locked() {
+                finish_locked();
+            }
+            // Other harts still own Running tasks; wait for them to wake or
+            // terminate. There is no preemption, so spinning is sufficient.
+            KERNEL_LOCK.release();
+            core::hint::spin_loop();
+            KERNEL_LOCK.acquire();
+        }
     }
 }
 
 #[no_mangle]
-pub extern "C" fn kmain() -> ! {
+extern "C" fn secondary_main(hartid: usize) -> ! {
+    if hartid >= MAX_HARTS {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let stack = hart_stack_top(hartid);
     unsafe {
         asm!(
             "csrw sie, zero",
-            "csrw sscratch, zero",
             "csrw stvec, {}",
+            "csrw sscratch, {}",
+            "mv tp, {}",
             in(reg) trap_vector as usize,
+            in(reg) stack,
+            in(reg) hartid,
         );
     }
-    log(b"aistaCore: QEMU RV64 microkernel\n");
+    ONLINE_COUNT.fetch_add(1, Ordering::AcqRel);
+    while !BOOT_RELEASE.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    start_hart(hartid);
+}
+
+#[no_mangle]
+pub extern "C" fn kmain(hartid: usize) -> ! {
+    if hartid >= MAX_HARTS {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let stack = hart_stack_top(hartid);
+    unsafe {
+        asm!(
+            "csrw sie, zero",
+            "csrw stvec, {}",
+            "csrw sscratch, {}",
+            in(reg) trap_vector as usize,
+            in(reg) stack,
+        );
+    }
+    log(b"aistaCore: QEMU RV64 microkernel (SMP)\n");
     if load_task(0, INIT_IMAGE, 0, [EMPTY_CAP; CAPS_PER_TASK]).is_err() {
         panic!("cannot load init image");
     }
-    unsafe {
-        TASKS[0].state = TaskState::Running;
-        CURRENT = 0;
+    // The boot hart is already online. Start every other possible physical
+    // hart through SBI HSM; absent harts return an error and are skipped.
+    ONLINE_COUNT.store(1, Ordering::Release);
+    let mut expected = 1usize;
+    for h in 0..MAX_HARTS {
+        if h == hartid {
+            continue;
+        }
+        let rc = sbi_call(
+            0x4853_4D, // "HSM"
+            0,         // sbi_hart_start
+            h,
+            secondary_entry as usize,
+            0,
+        );
+        if rc == 0 {
+            expected += 1;
+        }
     }
-    switch_address_space(unsafe { TASKS[0].root });
-    unsafe { trap_restore(addr_of!(TASKS[0].frame)) }
+    while ONLINE_COUNT.load(Ordering::Acquire) < expected {
+        core::hint::spin_loop();
+    }
+    let online = ONLINE_COUNT.load(Ordering::Acquire);
+    log(b"aista: harts online=");
+    log_dec(online as u64);
+    log(b"\n");
+    BOOT_RELEASE.store(true, Ordering::Release);
+    start_hart(hartid);
 }

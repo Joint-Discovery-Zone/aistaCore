@@ -1,56 +1,89 @@
 #!/usr/bin/env bash
-# Build and boot aistaCore under QEMU virt, then assert the observable contract.
+# Build and boot aistaCore under QEMU virt on several SMP configurations, then
+# assert the observable single-core and multi-hart contract.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${AISTA_BUILD_DIR:-$repo/target/qemu}"
 qemu="${QEMU:-qemu-system-riscv64}"
-log="${AISTA_QEMU_LOG:-$out/qemu-smoke.log}"
 timeout_s="${QEMU_TIMEOUT:-15}"
+smp_list="${QEMU_SMP_LIST:-1 2 4}"
 
 "$repo/kernel/build-standalone.sh"
 mkdir -p "$out"
-set +e
-timeout "$timeout_s" "$qemu" \
-  -machine virt -bios default -m 128M -smp 1 \
-  -display none -serial "file:$log" -monitor none \
-  -kernel "$out/kernel/kernel.elf"
-qemu_rc=$?
-set -e
-cat "$log"
-if [ "$qemu_rc" -ne 0 ]; then
-  echo "FAIL: QEMU did not exit cleanly via SBI shutdown (rc=$qemu_rc)" >&2
-  exit 1
-fi
 
-# Show only the kernel/user serial lines after the OpenSBI banner.
-serial="$(awk '/^aistaCore:/{show=1} show' "$log")"
-for needle in \
-  "aistaCore: QEMU RV64 microkernel" \
-  "init: user mode online" \
-  "init: capability rights enforced" \
-  "init: invalid pointers rejected" \
-  "aista: fault task=1 cause=13 stval=0x80200000" \
-  "aista: fault task=2 cause=15 stval=0x40000000" \
-  "echo: first reply sent" \
-  "init: echo reply 0 verified" \
-  "init: echo reply 1 verified" \
-  "init: echo reply 2 verified" \
-  "init: echo replies verified" \
-  "init: all checks passed" \
-  "aista: exit task=0 code=0" \
-  "echo: shutdown received" \
-  "aista: exit task=3 code=0" \
-  "AISTA_DONE exited=2 faulted=2 status=0"
-do
-  if ! grep -Fq -- "$needle" <<<"$serial"; then
-    echo "FAIL: missing serial expectation: $needle" >&2
+for harts in $smp_list; do
+  if ! [[ "$harts" =~ ^[0-9]+$ ]] || [ "$harts" -lt 1 ] || [ "$harts" -gt 4 ]; then
+    echo "FAIL: QEMU_SMP_LIST entries must be integers in 1..4 (MAX_HARTS=4): $harts" >&2
     exit 1
   fi
-done
-for forbidden in "init: FAILED" "probe: survived" "KERNEL PANIC" "echo: receive failed" "echo: send failed"; do
-  if grep -Fq -- "$forbidden" <<<"$serial"; then
-    echo "FAIL: unexpected serial output: $forbidden" >&2
+  log="$out/qemu-smoke-smp${harts}.log"
+  echo "=== QEMU virt -smp $harts ==="
+  set +e
+  timeout "$timeout_s" "$qemu" \
+    -machine virt -bios default -m 128M -smp "$harts" \
+    -display none -serial "file:$log" -monitor none \
+    -kernel "$out/kernel/kernel.elf"
+  qemu_rc=$?
+  set -e
+  cat "$log"
+  if [ "$qemu_rc" -ne 0 ]; then
+    echo "FAIL: QEMU -smp $harts did not exit cleanly via SBI shutdown (rc=$qemu_rc)" >&2
     exit 1
   fi
+
+  # Show only the kernel/user serial lines after the OpenSBI banner.
+  serial="$(awk '/^aistaCore:/{show=1} show' "$log")"
+  for needle in \
+    "aistaCore: QEMU RV64 microkernel (SMP)" \
+    "aista: harts online=$harts" \
+    "init: user mode online" \
+    "init: running on hart " \
+    "init: capability rights enforced" \
+    "init: invalid pointers rejected" \
+    "aista: fault task=1 cause=13 stval=0x80200000" \
+    "aista: fault task=2 cause=15 stval=0x40000000" \
+    "echo: first reply sent on hart " \
+    "init: echo reply 0 verified" \
+    "init: echo reply 1 verified" \
+    "init: echo reply 2 verified" \
+    "init: echo replies verified" \
+    "init: all checks passed" \
+    "aista: exit task=0 code=0" \
+    "echo: shutdown received" \
+    "aista: exit task=3 code=0" \
+    "AISTA_DONE exited=2 faulted=2 status=0 harts_used="
+  do
+    if ! grep -Fq -- "$needle" <<<"$serial"; then
+      echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
+      exit 1
+    fi
+  done
+  for forbidden in "init: FAILED" "probe: survived" "KERNEL PANIC" "AISTA_DEADLOCK" \
+    "echo: receive failed" "echo: send failed" "S-mode exception" "trap without current task"
+  do
+    if grep -Fq -- "$forbidden" <<<"$serial"; then
+      echo "FAIL: unexpected serial output for -smp $harts: $forbidden" >&2
+      exit 1
+    fi
+  done
+
+  done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
+  prefix="AISTA_DONE exited=2 faulted=2 status=0 harts_used="
+  case "$done_line" in
+    "$prefix"*) used="${done_line#"$prefix"}" ;;
+    *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;
+  esac
+  if ! [[ "$used" =~ ^[0-9]+$ ]] || [ "$used" -lt 1 ] || [ "$used" -gt "$harts" ]; then
+    echo "FAIL: harts_used=$used is out of range for -smp $harts" >&2
+    exit 1
+  fi
+  # On SMP boots at least one secondary hart must actually run a U-mode task;
+  # a run where only the boot hart ever executes user code is a regression.
+  if [ "$harts" -ge 2 ] && [ "$used" -lt 2 ]; then
+    echo "FAIL: -smp $harts booted but only $used hart(s) executed user tasks" >&2
+    exit 1
+  fi
+  echo "OK: -smp $harts online=$harts harts_used=$used"
+  cp "$log" "$out/qemu-smoke.log"
 done
-echo "QEMU_SMOKE_OK $log"
+echo "QEMU_SMOKE_OK harts=[$smp_list]"

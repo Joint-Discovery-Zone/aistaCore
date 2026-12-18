@@ -9,7 +9,7 @@
 mod common;
 
 use aista_abi::*;
-use common::{exit, log, syscall};
+use common::{exit, log, log_dec, syscall};
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -45,7 +45,10 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
             exit(3);
         }
         if !logged {
-            log("echo: first reply sent\n");
+            let hart = syscall(SYS_HARTID, 0, 0, 0, 0);
+            log("echo: first reply sent on hart ");
+            log_dec(hart as usize);
+            log("\n");
             logged = true;
         }
     }

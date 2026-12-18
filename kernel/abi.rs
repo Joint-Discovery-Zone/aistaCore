@@ -23,6 +23,8 @@ pub const SYS_SPAWN: usize = 6;
 pub const SYS_SEND: usize = 7;
 pub const SYS_RECV: usize = 8;
 pub const SYS_NB_RECV: usize = 9;
+/// Return the physical hart id executing the calling task (0-based).
+pub const SYS_HARTID: usize = 10;
 
 /// User image selectors accepted by `SYS_SPAWN`. Image 0 is the boot init.
 pub const IMAGE_INIT: usize = 0;

@@ -39,6 +39,23 @@ pub fn log(text: &str) {
     let _ = syscall(SYS_LOG, text.as_ptr() as usize, text.len(), 0, 0);
 }
 
+/// Append an unsigned decimal number to the kernel log.
+#[allow(dead_code)]
+pub fn log_dec(mut value: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let digits = &buf[i..];
+    let _ = syscall(SYS_LOG, digits.as_ptr() as usize, digits.len(), 0, 0);
+}
+
 /// Terminate this task. The kernel does not return to user mode afterward.
 pub fn exit(code: usize) -> ! {
     let _ = syscall(SYS_EXIT, code, 0, 0, 0);
@@ -46,4 +63,3 @@ pub fn exit(code: usize) -> ! {
         unsafe { asm!("ebreak") };
     }
 }
-

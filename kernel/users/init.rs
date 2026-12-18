@@ -10,7 +10,7 @@
 mod common;
 
 use aista_abi::*;
-use common::{exit, log, syscall};
+use common::{exit, log, log_dec, syscall};
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -36,6 +36,10 @@ fn expect_zero(rc: isize, what: &str) {
 #[inline(never)]
 pub extern "C" fn service_main(_arg: usize) -> ! {
     log("init: user mode online\n");
+    let hart = syscall(SYS_HARTID, 0, 0, 0, 0);
+    log("init: running on hart ");
+    log_dec(hart as usize);
+    log("\n");
 
     // Every task starts with an empty capability table.
     let req = syscall(SYS_ENDPOINT, 0, 0, 0, 0);

@@ -15,9 +15,8 @@ SECTIONS
     *(.data .data.*)
     *(.sdata .sdata.*)
   }
-  .bss (NOLOAD) : ALIGN(4096) {
+  .bss (NOLOAD) : ALIGN(16384) {
     __bss_start = .;
-    *(.bss.stack)
     *(.bss .bss.*)
     *(.sbss .sbss.*)
     *(COMMON)
