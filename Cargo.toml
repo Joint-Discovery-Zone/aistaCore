@@ -1,0 +1,31 @@
+[package]
+name = "aistacore"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+description = "A bounded Rust capability-endpoint state machine for single-host IPC"
+repository = "https://github.com/zeionl84/aistaCore"
+publish = false
+exclude = ["src/protocol.rs", "src/wire.rs"]
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+std = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+[profile.test]
+overflow-checks = true
+debug-assertions = true
