@@ -8,7 +8,7 @@ qemu="${QEMU:-qemu-system-riscv64}"
 timeout_s="${QEMU_TIMEOUT:-15}"
 smp_list="${QEMU_SMP_LIST:-1 2 4}"
 
-"$repo/kernel/build-standalone.sh"
+bash "$repo/kernel/build-standalone.sh"
 mkdir -p "$out"
 
 for harts in $smp_list; do
@@ -34,24 +34,31 @@ for harts in $smp_list; do
   # Show only the kernel/user serial lines after the OpenSBI banner.
   serial="$(awk '/^aistaCore:/{show=1} show' "$log")"
   for needle in \
-    "aistaCore: QEMU RV64 microkernel (SMP)" \
+    "aistaCore: microkernel mechanisms only (SMP)" \
     "aista: harts online=$harts" \
     "init: user mode online" \
     "init: running on hart " \
     "init: capability rights enforced" \
     "init: invalid pointers rejected" \
+    "init: echo replies verified" \
+    "echo: shutdown received" \
+    "init: capability revoke tree passed" \
+    "init: preemption pair passed" \
     "aista: fault task=1 cause=13 stval=0x80200000" \
     "aista: fault task=2 cause=15 stval=0x40000000" \
+    "init: fault isolation and zombie status passed" \
+    "aista: exit task=1 code=42" \
+    "init: child exit and wait passed" \
+    "init: blocked task kill passed" \
+    "init: running task kill passed" \
+    "init: notifications passed" \
+    "init: cross-task revoke passed" \
+    "init: memory, frames and task lifecycle reclaim passed" \
+    "init: irq delegation bookkeeping passed" \
     "echo: first reply sent on hart " \
-    "init: echo reply 0 verified" \
-    "init: echo reply 1 verified" \
-    "init: echo reply 2 verified" \
-    "init: echo replies verified" \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "echo: shutdown received" \
-    "aista: exit task=3 code=0" \
-    "AISTA_DONE exited=2 faulted=2 status=0 harts_used="
+    "AISTA_DONE exited=607 faulted=2 killed=2 bad=1 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -68,11 +75,12 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=2 faulted=2 status=0 harts_used="
+  prefix="AISTA_DONE exited=607 faulted=2 killed=2 bad=1 harts_used="
   case "$done_line" in
-    "$prefix"*) used="${done_line#"$prefix"}" ;;
+    "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;
   esac
+  used="${used% status=2}"
   if ! [[ "$used" =~ ^[0-9]+$ ]] || [ "$used" -lt 1 ] || [ "$used" -gt "$harts" ]; then
     echo "FAIL: harts_used=$used is out of range for -smp $harts" >&2
     exit 1

@@ -19,6 +19,19 @@ _start:
 /// Enter S-mode through `ecall`. a0 carries arguments and the signed return value.
 #[inline(never)]
 pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    syscall5(n, a0, a1, a2, a3, 0)
+}
+
+/// Five-argument form used by `SYS_TASK_CREATE`.
+#[inline(never)]
+pub fn syscall5(
+    n: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> isize {
     let ret: isize;
     unsafe {
         asm!(
@@ -27,6 +40,7 @@ pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
             in("a1") a1,
             in("a2") a2,
             in("a3") a3,
+            in("a4") a4,
             in("a7") n,
             options(nostack)
         );

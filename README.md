@@ -1,83 +1,77 @@
 # aistaCore
 
-aistaCore 现在包含一个**可在 QEMU RISC-V 64 `virt` 上真实启动的 SMP Rust 微内核原型**。它在 S-mode 管理 Sv39 独立地址空间、任务、陷阱、能力端点 IPC 以及最多 4 个 hart 的启动与调度，在 U-mode 运行三个不链接 libstd/libc 的用户镜像：验收程序 `init`、回显服务 `echo` 和故障探针 `probe`。
+aistaCore 是一个可在 QEMU RISC-V 64 `virt` 上启动的 **SMP Rust 微内核（机制内核，最多 4 个 hart）**。内核只提供地址空间、物理帧、任务/抢占调度、同步端点、通知、中断委托和可撤销能力；程序加载、内存布局、启动策略与验收测试都在 U-mode 的 `init` 中实现。它不兼容 Linux/POSIX，未做形式化验证，也不是面向多租户生产的加固内核。
 
-> 这是一个多核（SMP，最多 4 个 hart）、协作式、固定资源上限的教学/原型内核，不是 Linux/POSIX 兼容内核，也未经过形式化验证。多核启动由 S-mode 内核通过 SBI HSM 完成：每个 hart 有独立陷阱栈，内核共享状态由一把粗粒度自旋锁保护，任务在 U-mode 执行时锁已释放，因此可以真正并行运行。没有定时器抢占、IPI 或细粒度对象锁。详细设计与限制见 [docs/MICROKERNEL.md](docs/MICROKERNEL.md)。
+详细设计、ABI 与验证范围见 [docs/MICROKERNEL.md](docs/MICROKERNEL.md)。
 
-## 快速开始
+## 构建与验收
 
-依赖：`rustc` 及 `riscv64gc-unknown-none-elf` 目标库（`rustup target add riscv64gc-unknown-none-elf`）、`ld.lld`、`riscv64-linux-gnu-objcopy`、`qemu-system-riscv64`。不需要 Cargo 或 crates.io 依赖。
+依赖：带 `riscv64gc-unknown-none-elf` core 库的 `rustc`、`ld.lld`、`riscv64-linux-gnu-objcopy`、`qemu-system-riscv64`。不需要 Cargo、crates.io 或 libc/libstd。
 
 ```sh
-# 使用已安装 riscv64gc-unknown-none-elf 目标库的 rustc（该库随 rustup 目标安装）
-# 编译内核、ABI 与三个用户镜像到 target/qemu/
-kernel/build-standalone.sh
+# 编译内核和六个 U-mode 镜像：init、echo、probe、child、waiter、spinner
+bash kernel/build-standalone.sh
 
-# 一键在 QEMU 上依次以 -smp 1、2、4 启动，并对串口输出做断言
-kernel/test-qemu.sh
+# 构建并在 QEMU 上依次验证 -smp 1、2、4
+bash kernel/test-qemu.sh
 
 # 只验证指定核数（1..4）
-QEMU_SMP_LIST="4" kernel/test-qemu.sh
+QEMU_SMP_LIST=4 bash kernel/test-qemu.sh
 
-# 可选：使用独立的 RV64 无标准库 rustc/sysroot
-# RUSTC=/path/to/rustc AISTA_NONE_SYSROOT=/path/to/sysroot kernel/test-qemu.sh
-# 本工作区交付实测命令（本地预置的 1.85.1 编译器，自动匹配本地 sysroot）：
-# RUSTC=/tmp/aista-rust-1.85.1-x86/tool/bin/rustc kernel/test-qemu.sh
+# 若 rustc 的 RV64 core 库不在默认位置，可指定独立工具链/sysroot
+RUSTC=/tmp/aista-rust-1.85.1-x86/tool/bin/rustc \
+AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" bash kernel/test-qemu.sh
 ```
 
-本工作区已用 rustc 1.85.1、QEMU 8.2.2 / OpenSBI 1.3 在 `-smp 1/2/4` 下实测通过；`AISTA_NONE_SYSROOT` 也可指向任意含 `lib/rustlib/riscv64gc-unknown-none-elf/lib` 的 sysroot。`kernel/test-qemu.sh` 退出码 0 且尾部出现 `QEMU_SMOKE_OK harts=[1 2 4]` 即表示验收通过。`-smp 4` 的串口核心内容如下：
+本工作区已用 rustc 1.85.1、QEMU 8.2.2 / OpenSBI 1.3 通过 `kernel/test-qemu.sh`：输出末尾为 `QEMU_SMOKE_OK harts=[1 2 4]`，退出码 0。单次启动的核心串口输出（`-smp 4`，日志可能因多 hart 并发在系统调用边界交错）：
 
 ```text
-aistaCore: QEMU RV64 microkernel (SMP)
+aistaCore: microkernel mechanisms only (SMP)
 aista: harts online=4
-init: user mode online
 init: running on hart 0
+init: user mode online
 init: capability rights enforced
 init: invalid pointers rejected
-aista: fault task=1 cause=13 stval=0x80200000 pc=0x4000004e hart=1
-aista: fault task=2 cause=15 stval=0x40000000 pc=0x4000007e hart=2
-echo: first reply sent on hart 1
-init: echo reply 0 verified
-init: echo reply 1 verified
-init: echo reply 2 verified
+aista: fault task=1 cause=13 stval=0x80200000 sepc=0x40000058
+aista: fault task=2 cause=15 stval=0x40000000 sepc=0x40000088
 init: echo replies verified
-echo: shutdown received
+init: capability revoke tree passed
+init: preemption pair passed
+init: fault isolation and zombie status passed
+init: child exit and wait passed
+init: blocked task kill passed
+init: running task kill passed
+init: notifications passed
+init: cross-task revoke passed
+init: memory, frames and task lifecycle reclaim passed
+init: irq delegation bookkeeping passed
 init: all checks passed
-aista: exit task=3 code=0
 aista: exit task=0 code=0
-AISTA_DONE exited=2 faulted=2 status=0 harts_used=4
+AISTA_DONE exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2
 ```
 
-不同运行中 hart 分配、日志先后顺序和 `harts_used`（可能是 3 或 4）可以变化；脚本断言在线 hart 数为请求的核数，并在 `-smp ≥ 2` 时要求至少 2 个 hart 真正执行过用户任务。
+`faulted=2`、`killed=2` 和 `bad=1` 是验收程序故意制造的三类非正常结束：两个故障探针、两个被终止的任务，以及以退出码 42 结束的 child（用于检查正常退出码传递）。它们不影响 `init: all checks passed` 与 `exit task=0 code=0`；`status` 只是全系统非零退出汇总。脚本在 `-smp ≥ 2` 时还要求至少 2 个 hart 真正执行过用户任务。
 
-## 微内核已实现的内容
+## 内核保留的机制
 
-- **SMP 启动**：引导 hart 在 `_start` 清零 `.bss`、装载 `init`，再通过 SBI HSM `hart_start` 拉起其余 hart；每个 hart 有独立 16 KiB 陷阱栈、`sscratch` 和当前任务槽。`kmain` 等待所有成功启动的 hart 上线后释放统一启动屏障，各 hart 从全局就绪队列领取任务并进入 U-mode。不存在的 hart 会被 HSM 拒绝并跳过。
-- **地址空间**：每任务独立 Sv39 根页表；S-mode 仅能看到 1 GiB RAM 恒等叶；用户代码映射 U/R/X、用户栈映射 U/R/W；内核对所有用户指针做显式页表遍历与权限检查，数据逐字节复制。
-- **陷阱**：每个 hart 用自己的陷阱栈，入口由栈地址恢复 hart 索引，完整保存/恢复通用寄存器与 `sepc/sstatus/scause/stval`；`ecall` 是唯一 U→S 入口；用户态缺页只终止当前任务，其他任务继续；S-mode 异常视为内核缺陷。
-- **调度与任务**：固定 4 个任务槽，非抢占全局轮转；`yield`、阻塞收发、退出和故障是调度点。单个 `KERNEL_LOCK` 原子自旋锁保护任务表、端点表、页帧池与每 hart 调度状态，进入 U-mode 前释放，所以用户任务可跨 hart 并行执行；没有 Ready/Running 任务时，最后一个持锁 hart 汇总 `AISTA_DEADLOCK` 或 `AISTA_DONE … harts_used=N` 并经 SBI 关机。
-- **能力与 IPC**：8 个端点；每任务 8 格能力表；`RIGHT_SEND`/`RIGHT_RECV` 可降权派生、不可放大；32 字节复制消息；邮箱、阻塞发送者 FIFO 提升、阻塞接收唤醒；`SYS_NB_RECV` 非阻塞查询。
-- **验收**：`init` 验证反向权限被拒、非法收发缓冲区被拒、三个端到端 echo 往返、两个探针分别触发加载/存储缺页且不拖垮服务，最后经 SBI 正常关机。
-
-设计文档：[docs/MICROKERNEL.md](docs/MICROKERNEL.md)。代码在 [kernel/](kernel/)：`main.rs`（内核）、`abi.rs`（ABI）、`users/{init,echo,probe}.rs`（用户镜像）、`build-standalone.sh` 与 `test-qemu.sh`。系统调用 `SYS_HARTID`（号 10）返回调用任务当前所在物理 hart 号，供用户态观测多核调度。
-
-## 目录
-
-| 路径 | 内容 |
+| 机制 | 实现 |
 |---|---|
-| `kernel/` | RV64 裸机微内核、ABI、用户镜像、链接脚本、构建与 QEMU 测试脚本 |
-| `docs/MICROKERNEL.md` | 微内核设计与实现说明 |
-| `src/`, `Cargo.toml`, `docs/DESIGN.md` | 原有的宿主内 Rust 消息端点状态机库及其文档；与 `kernel/` 独立，仍可作为库组件使用 |
-| `docs/KOKORA_AUDIT.md`, `docs/kokora/` | 对 KokoraCore ABI 提案与现有源码的对照记录，作为历史参考保留 |
+| SMP 启动与执行 | 引导 hart 清 BSS；通过 SBI HSM 启动其余 hart，成功返回才计入上线数。每个 hart 有独立 16 KiB 陷阱栈、`sscratch`、`HART_CURRENT` 与定时器。统一启动屏障后所有 hart 竞争领取就绪任务。 |
+| 地址空间与帧 | Sv39 每任务独立根页表；`SYS_AS_CREATE`、`SYS_FRAME_ALLOC`、`SYS_MAP/UNMAP/PROTECT` 对象化内存管理。物理帧引用计数，最后一个引用释放即回收；页表页随地址空间销毁。 |
+| 内核/用户边界 | 所有用户指针由内核显式遍历页表校验并按字节复制；U 页在 S-mode 不启用 SUM。用户装载自己的镜像（代码 RX、栈 RW），内核不解析 ELF、不定义程序布局。 |
+| 抢占调度与任务生命周期 | 10 ms S-timer 轮转 + 软件 IPI 抢占/停止核；最多 16 个任务槽。`TASK_CREATE/START/WAIT/KILL` 支持 Created/Ready/Running/Blocked/Dead(zombie)，退出状态和故障原因可被父任务等待。 |
+| 同步 IPC 与通知 | 最多 32 个端点，每端点 2 条缓冲消息、每条 32 字节；发送/接收阻塞、FIFO 发送者提升、非阻塞接收。最多 32 个通知对象，64 位 word + 等待队列；`SYS_NOTIFY_WAIT` 可原子等待并清除位。 |
+| 能力系统 | 每任务 64 格能力表；每任务槽 0 是唯一不可删除的 root authority。端点、AS、帧、任务、通知、中断均有带类型、代际、权限的能力；`DERIVE/GRANT` 只能降权；`CAP_DELETE` 引用计数回收；`REVOKE` 沿原始来源戳递归撤销活后代但保留调用 capability。 |
+| 外部中断委托 | `SYS_IRQ_CREATE` 把 PLIC source 绑定到通知对象，外部中断 claim/disable/complete 后以位图 signal；`SYS_NOTIFY_ACK` 由拥有 WAIT 权限的用户驱动重新使能，实现内核中断入口与用户驱动分离。 |
+| 收尾 | 最后一个可运行任务离开后，由持锁 hart 汇总退出/故障/杀死计数；有阻塞任务则报告 `AISTA_DEADLOCK`，否则经 SBI 关机。 |
 
-## 原有宿主端点库（0.1）
+内核主动**不包含**：文件系统、网络、ELF 解析、用户态驱动、进程管理器、服务策略、shell、性能优化/缓存、无锁算法或用户态地址空间预留策略。用户 `init` 只负责启动策略、载入镜像和验收；内核仅嵌入初始 `init` 镜像。
 
-`src/` 中的库是有界的 Rust 消息端点状态机，可作为宿主内内核服务组件；它不包含 CPU 调度、分页或系统调用 ABI。其原有验证命令仍从仓库根目录运行：
+关键文件：[kernel/abi.rs](kernel/abi.rs)（ABI v2）、[kernel/main.rs](kernel/main.rs)（启动/SMP/陷阱/调度）、[kernel/memory.rs](kernel/memory.rs)（帧与 Sv39）、[kernel/objects.rs](kernel/objects.rs)（能力/对象/系统调用）、[kernel/users/init.rs](kernel/users/init.rs)（U-mode 启动器与验收）。
 
-```sh
-cargo test --offline --features std --lib
-cargo clippy --offline --all-targets --all-features -- -D warnings
-cargo check --offline --no-default-features
-```
+## 已知边界
 
-该库的测试不等价于 `kernel/` 的裸机隔离测试；裸机验收以上文 `kernel/test-qemu.sh` 的 QEMU 串口断言为准。
+- 固定资源上限，无用户态动态扩容；所有内核共享状态仍由一把自旋锁保护，处于真实并行但非可扩展多核。
+- 单核 128 MiB `virt` 配置，最多 4 个 hart；用户态驱动、消息路由与策略未实现。
+- 中断委托测试验证 PLIC 绑定、使能/关闭与重复绑定拒绝，不等价于完整设备驱动或生产级中断子系统验收。
+- `src/` 与 `docs/DESIGN.md` 是原有的宿主内消息端点状态机库和历史设计文档，与裸机 `kernel/` 独立；原有验证命令仍为 `cargo test --offline --features std --lib`、`cargo clippy --offline --all-targets --all-features -- -D warnings`、`cargo check --offline --no-default-features`。

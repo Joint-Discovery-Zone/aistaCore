@@ -33,7 +33,8 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 "$rustc" --crate-name aista_abi --crate-type rlib "${common[@]}" \
   --emit=dep-info="$out/abi.d",link -o "$out/libaista_abi.rlib" "$repo/kernel/abi.rs"
 
-for service in init echo probe; do
+# Test payloads are built before init because init embeds their raw images.
+for service in echo probe child waiter spinner init; do
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
     "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
@@ -47,4 +48,4 @@ AISTA_OUT="$out" "$rustc" --crate-name aista_kernel --crate-type bin \
   "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
   -C link-arg=--gc-sections -C link-arg=--no-relax \
   --extern aista_abi="$out/libaista_abi.rlib" --emit=dep-info="$out/kernel.d",link -o "$out/kernel/kernel.elf" "$repo/kernel/main.rs"
-echo "built: $out/kernel/kernel.elf and init/echo/probe images"
+echo "built: $out/kernel/kernel.elf and init/echo/probe/child/waiter/spinner images"

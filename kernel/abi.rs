@@ -1,15 +1,44 @@
-//! aistaCore QEMU/RV64 syscall ABI, version 1.
+//! aistaCore QEMU/RV64 syscall ABI, version 2.
 //!
-//! The kernel copies user arguments into its own structures. Every pointer is
-//! validated against the calling task's page table before a single byte is read
-//! or written. There is no shared memory between user tasks.
+//! The kernel owns only mechanisms: address spaces, physical frames, tasks,
+//! synchronous endpoints, notifications, IRQ delegation and capabilities.
+//! Loading programs, choosing memory layouts and defining services belong to
+//! user mode. Every user pointer is translated and rights-checked in S-mode.
 #![no_std]
 #![allow(dead_code)]
 
-/// Resource right: may enqueue a 32-byte message on the endpoint.
-pub const RIGHT_SEND: usize = 1;
-/// Resource right: may dequeue a 32-byte message from the endpoint.
-pub const RIGHT_RECV: usize = 2;
+/// Capability rights. A capability may only be derived with a subset of its
+/// rights, and every operation checks the rights it requires.
+pub const RIGHT_SEND: usize = 1 << 0;
+pub const RIGHT_RECV: usize = 1 << 1;
+pub const RIGHT_NOTIFY: usize = 1 << 2;
+pub const RIGHT_WAIT: usize = 1 << 3;
+pub const RIGHT_MAP: usize = 1 << 4;
+pub const RIGHT_UNMAP: usize = 1 << 5;
+pub const RIGHT_PROTECT: usize = 1 << 6;
+pub const RIGHT_GRANT: usize = 1 << 7;
+pub const RIGHT_TCTL: usize = 1 << 8;
+pub const RIGHT_READ: usize = 1 << 9;
+pub const RIGHT_WRITE: usize = 1 << 10;
+pub const RIGHT_EXEC: usize = 1 << 11;
+pub const RIGHT_ALLOC_AS: usize = 1 << 12;
+pub const RIGHT_ALLOC_TASK: usize = 1 << 13;
+pub const RIGHT_ALLOC_FRAME: usize = 1 << 14;
+pub const RIGHT_ALLOC_IPC: usize = 1 << 15;
+pub const RIGHT_ALLOC_IRQ: usize = 1 << 16;
+
+/// All administrative rights carried by the bootstrap authority capability.
+pub const RIGHT_AUTH_ALL: usize = RIGHT_ALLOC_AS
+    | RIGHT_ALLOC_TASK
+    | RIGHT_ALLOC_FRAME
+    | RIGHT_ALLOC_IPC
+    | RIGHT_ALLOC_IRQ;
+
+/// Page protection bits use the same numerical values as Frame rights.
+pub const PROT_READ: usize = RIGHT_READ;
+pub const PROT_WRITE: usize = RIGHT_WRITE;
+pub const PROT_EXEC: usize = RIGHT_EXEC;
+
 /// Fixed message size. Words are carried as four native-endian `u64` values.
 pub const MESSAGE_SIZE: usize = 32;
 
@@ -19,37 +48,64 @@ pub const SYS_EXIT: usize = 2;
 pub const SYS_YIELD: usize = 3;
 pub const SYS_ENDPOINT: usize = 4;
 pub const SYS_DERIVE: usize = 5;
-pub const SYS_SPAWN: usize = 6;
 pub const SYS_SEND: usize = 7;
 pub const SYS_RECV: usize = 8;
 pub const SYS_NB_RECV: usize = 9;
 /// Return the physical hart id executing the calling task (0-based).
 pub const SYS_HARTID: usize = 10;
-
-/// User image selectors accepted by `SYS_SPAWN`. Image 0 is the boot init.
-pub const IMAGE_INIT: usize = 0;
-pub const IMAGE_ECHO: usize = 1;
-pub const IMAGE_PROBE: usize = 2;
-/// `SYS_SPAWN` cap arguments use this value to mean "no capability".
-pub const NO_CAP: usize = usize::MAX;
+pub const SYS_CAP_DELETE: usize = 11;
+pub const SYS_REVOKE: usize = 12;
+pub const SYS_CAP_GRANT: usize = 13;
+pub const SYS_AS_CREATE: usize = 14;
+pub const SYS_FRAME_ALLOC: usize = 15;
+pub const SYS_FRAME_WRITE: usize = 16;
+pub const SYS_MAP: usize = 17;
+pub const SYS_UNMAP: usize = 18;
+pub const SYS_PROTECT: usize = 19;
+pub const SYS_TASK_CREATE: usize = 20;
+pub const SYS_TASK_START: usize = 21;
+pub const SYS_TASK_WAIT: usize = 22;
+pub const SYS_TASK_KILL: usize = 23;
+pub const SYS_NOTIFY_CREATE: usize = 24;
+pub const SYS_NOTIFY_SIGNAL: usize = 25;
+pub const SYS_NOTIFY_WAIT: usize = 26;
+pub const SYS_IRQ_CREATE: usize = 27;
+pub const SYS_NOTIFY_ACK: usize = 28;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;
 pub const ERR_NOENT: isize = -3;
+pub const ERR_BADF: isize = -9;
 pub const ERR_AGAIN: isize = -11;
 pub const ERR_NOMEM: isize = -12;
 pub const ERR_FAULT: isize = -14;
 pub const ERR_BUSY: isize = -16;
-pub const ERR_BADF: isize = -9;
 pub const ERR_INVAL: isize = -22;
 pub const ERR_NOSYS: isize = -38;
 
-/// User virtual addresses used by the image layout. User code is linked at
-/// `CODE_BASE`; the kernel maps only the pages that hold the image there.
+/// User virtual addresses used by the demo layout. The kernel does not impose
+/// this layout: init chooses it when it creates address spaces and frames.
 pub const CODE_BASE: usize = 0x4000_0000;
-/// Four writable stack pages below this top address.
 pub const STACK_TOP: usize = 0x5000_0000;
-/// A deliberately unavailable kernel address, used by the fault probe.
 pub const KERNEL_PROBE_ADDR: usize = 0x8020_0000;
-/// Magic first word sent by init to ask echo to exit cleanly.
-pub const SHUTDOWN_MAGIC: u64 = 0x4e57_4f44_5455_4853; // little-endian bytes "SHUTDOWN"
+pub const SHUTDOWN_MAGIC: u64 = 0x4e57_4f44_5455_4853; // "SHUTDOWN" LE
+pub const CAPCHECK_MAGIC: u64 = 0x4341_5043_484b_0001;
+
+/// Task termination status, copied to the parent by `SYS_TASK_WAIT`.
+pub const STATUS_KIND_SHIFT: u32 = 32;
+pub const STATUS_EXITED: u64 = 0;
+pub const STATUS_FAULTED: u64 = 1;
+pub const STATUS_KILLED: u64 = 2;
+
+pub fn status_exit(code: usize) -> u64 {
+    (code as u64) & 0xffff_ffff
+}
+pub fn status_fault(cause: usize) -> u64 {
+    (STATUS_FAULTED << STATUS_KIND_SHIFT) | (cause as u64 & 0xffff_ffff)
+}
+pub fn status_killed() -> u64 {
+    STATUS_KILLED << STATUS_KIND_SHIFT
+}
+pub fn status_kind(status: u64) -> u64 {
+    status >> STATUS_KIND_SHIFT
+}

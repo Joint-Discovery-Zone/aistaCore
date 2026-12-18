@@ -1,8 +1,10 @@
-//! Boot init / acceptance test running in U-mode.
+//! User-mode boot policy and acceptance suite.
 //!
-//! It spawns two fault probes and an echo server, injects three messages
-//! through a send-only/receive-only capability split, verifies the replies and
-//! asks echo to terminate. It cannot touch another task's memory.
+//! This program owns all policy that a microkernel must not own: it contains
+//! the embedded program images, chooses an address-space layout, loads pages
+//! through frame capabilities, grants capabilities to new tasks and starts
+//! them. The kernel only provides address spaces, frames, tasks, IPC, IRQs and
+//! revocation mechanisms.
 #![no_std]
 #![no_main]
 
@@ -10,14 +12,28 @@
 mod common;
 
 use aista_abi::*;
-use common::{exit, log, log_dec, syscall};
+use common::{exit, log, log_dec, syscall, syscall5};
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    log("init: panic");
+    log("init: panic\n");
     exit(99)
 }
+
+static CHILD_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/child.bin"));
+static WAITER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/waiter.bin"));
+static SPINNER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/spinner.bin"));
+static ECHO_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/echo.bin"));
+static PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/probe.bin"));
+
+const AUTH: usize = 0;
+const STRESS_ROUNDS: usize = 600;
+const OWN_STACK_PAGES: usize = 4;
+const VA_DATA: usize = 0x6000_0000;
+const VA_DATA2: usize = 0x6000_1000;
+const VA_DATA3: usize = 0x6000_2000;
+const PAGE: usize = 4096;
 
 fn fail(what: &str) -> ! {
     log("init: FAILED ");
@@ -26,10 +42,600 @@ fn fail(what: &str) -> ! {
     exit(1)
 }
 
-fn expect_zero(rc: isize, what: &str) {
-    if rc != 0 {
+fn expect_eq(rc: isize, wanted: isize, what: &str) {
+    if rc != wanted {
+        log("init: FAILED ");
+        log(what);
+        log(" rc=");
+        os_dec(rc as usize);
+        log(" wanted=");
+        os_dec(wanted as usize);
+        log("\n");
         fail(what);
     }
+}
+
+fn must(rc: isize, what: &str) -> usize {
+    if rc < 0 {
+        log("init: FAILED ");
+        log(what);
+        log(" rc=");
+        os_dec(rc as usize);
+        log("\n");
+        fail(what);
+    }
+    rc as usize
+}
+
+fn os_dec(value: usize) {
+    log_dec(value);
+}
+
+fn done(what: &str) {
+    log("init: ");
+    log(what);
+    log(" passed\n");
+}
+
+fn as_create() -> usize {
+    must(syscall(SYS_AS_CREATE, AUTH, 0, 0, 0), "as create")
+}
+fn frame_alloc() -> usize {
+    must(syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0), "frame alloc")
+}
+fn map_page(as_h: usize, frame: usize, va: usize, prot: usize, what: &str) {
+    expect_eq(
+        syscall(SYS_MAP, as_h, frame, va, prot),
+        0,
+        what,
+    );
+}
+fn delete_cap(handle: usize, what: &str) {
+    expect_eq(syscall(SYS_CAP_DELETE, handle, 0, 0, 0), 0, what);
+}
+
+/// User-mode ELF-less loader: copy an embedded image byte range into frames,
+/// map them into a fresh address space, provide a stack, then create the TCB.
+/// This entire policy lives in U-mode; the kernel never sees an image format.
+fn load_task(image: &[u8], arg: usize) -> (usize, usize) {
+    let as_h = as_create();
+    let mut offset = 0usize;
+    let mut va = CODE_BASE;
+    while offset < image.len() {
+        let remaining = image.len() - offset;
+        let len = if remaining > PAGE { PAGE } else { remaining };
+        let frame = frame_alloc();
+        expect_eq(
+            syscall(
+                SYS_FRAME_WRITE,
+                frame,
+                image.as_ptr() as usize + offset,
+                len,
+                0,
+            ),
+            0,
+            "frame write image",
+        );
+        map_page(
+            as_h,
+            frame,
+            va,
+            PROT_READ | PROT_EXEC,
+            "map code page",
+        );
+        delete_cap(frame, "delete code frame cap");
+        offset += len;
+        va += PAGE;
+    }
+    for i in 0..OWN_STACK_PAGES {
+        let frame = frame_alloc();
+        map_page(
+            as_h,
+            frame,
+            STACK_TOP - (i + 1) * PAGE,
+            PROT_READ | PROT_WRITE,
+            "map stack page",
+        );
+        delete_cap(frame, "delete stack frame cap");
+    }
+    let tcb = must(
+        syscall5(SYS_TASK_CREATE, AUTH, as_h, CODE_BASE, STACK_TOP, arg),
+        "task create",
+    );
+    (as_h, tcb)
+}
+
+fn start_task(tcb: usize, what: &str) {
+    expect_eq(syscall(SYS_TASK_START, tcb, 0, 0, 0), 0, what);
+}
+
+fn wait_status(tcb: usize) -> u64 {
+    let mut status = 0u64;
+    expect_eq(
+        syscall(
+            SYS_TASK_WAIT,
+            tcb,
+            &mut status as *mut u64 as usize,
+            0,
+            0,
+        ),
+        0,
+        "task wait",
+    );
+    status
+}
+
+fn cleanup_task(tcb: usize, as_h: usize) {
+    delete_cap(tcb, "delete tcb cap");
+    delete_cap(as_h, "delete as cap");
+}
+
+fn yield_times(n: usize) {
+    for _ in 0..n {
+        expect_eq(syscall(SYS_YIELD, 0, 0, 0, 0), 0, "yield");
+    }
+}
+
+fn spawn(image: &[u8], arg: usize) -> (usize, usize) {
+    let pair = load_task(image, arg);
+    start_task(pair.1, "task start");
+    pair
+}
+
+fn test_rights_and_echo() {
+    // Every task starts with only its bootstrap capability; endpoints and all
+    // other objects come from explicit creation/derivation/grant.
+    let req = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "endpoint create");
+    let rep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "endpoint create");
+    let echo_recv = must(syscall(SYS_DERIVE, req, RIGHT_RECV, 0, 0), "derive recv");
+    let echo_send = must(syscall(SYS_DERIVE, rep, RIGHT_SEND, 0, 0), "derive send");
+    expect_eq(
+        syscall(SYS_DERIVE, echo_recv, RIGHT_SEND, 0, 0),
+        ERR_PERM,
+        "derive extra rights must fail",
+    );
+
+    let probe_msg = [0u64; 4];
+    expect_eq(
+        syscall(SYS_SEND, echo_recv, probe_msg.as_ptr() as usize, 0, 0),
+        ERR_PERM,
+        "send-right enforcement",
+    );
+    expect_eq(
+        syscall(SYS_RECV, echo_send, probe_msg.as_ptr() as usize, 0, 0),
+        ERR_PERM,
+        "recv-right enforcement",
+    );
+    log("init: capability rights enforced\n");
+
+    expect_eq(
+        syscall(SYS_SEND, req, 0x1000, 0, 0),
+        ERR_FAULT,
+        "unmapped send buffer",
+    );
+    expect_eq(
+        syscall(SYS_RECV, rep, CODE_BASE, 0, 0),
+        ERR_FAULT,
+        "read-only receive buffer",
+    );
+    log("init: invalid pointers rejected\n");
+
+    let (echo_as, echo) = load_task(ECHO_IMG, 0);
+    // Install the receive-only cap at slot 0 and the send-only cap at slot 1.
+    expect_eq(
+        syscall(SYS_CAP_GRANT, echo, 0, echo_recv, RIGHT_RECV),
+        0,
+        "grant recv cap",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, echo, 1, echo_send, RIGHT_SEND),
+        1,
+        "grant send cap",
+    );
+    start_task(echo, "echo start");
+
+    let mut sent = [[0u64; 4]; 3];
+    for i in 0..3 {
+        sent[i][0] = i as u64 + 1;
+        sent[i][1] = 0x1000 + (i as u64) * 7;
+        sent[i][2] = 0xDEAD_BEEF_0000_0000 | (i as u64);
+        sent[i][3] = 0x5555_5555_0000_0000 | ((i as u64) << 8) | 0x3c;
+    }
+    for i in 0..3 {
+        expect_eq(
+            syscall(SYS_SEND, req, sent[i].as_ptr() as usize, 0, 0),
+            0,
+            "send request",
+        );
+    }
+    for i in 0..3 {
+        let mut got = [0u64; 4];
+        expect_eq(
+            syscall(SYS_RECV, rep, got.as_mut_ptr() as usize, 0, 0),
+            0,
+            "receive reply",
+        );
+        let m = sent[i];
+        let expected = [
+            m[0],
+            m[1] ^ 0xFFFF_FFFF,
+            m[2].wrapping_add(m[0]),
+            m[3] ^ 0xa5a5_5a5a_a5a5_5a5a,
+        ];
+        if got != expected {
+            fail("reply mismatch");
+        }
+        log("init: echo reply ");
+        log_dec(i);
+        log(" verified\n");
+    }
+    log("init: echo replies verified\n");
+
+    let bye = [SHUTDOWN_MAGIC, 0, 0, 0];
+    expect_eq(
+        syscall(SYS_SEND, req, bye.as_ptr() as usize, 0, 0),
+        0,
+        "shutdown send",
+    );
+    let st = wait_status(echo);
+    if st != 0 {
+        fail("echo exit status");
+    }
+    cleanup_task(echo, echo_as);
+    delete_cap(echo_recv, "delete echo_recv cap");
+    delete_cap(echo_send, "delete echo_send cap");
+    delete_cap(req, "delete req endpoint cap");
+    delete_cap(rep, "delete rep endpoint cap");
+}
+
+fn test_capability_revoke_tree() {
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "revoke test endpoint");
+    let s1 = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive s1");
+    let s2 = must(syscall(SYS_DERIVE, s1, RIGHT_SEND, 0, 0), "derive s2");
+    let r1 = must(syscall(SYS_DERIVE, ep, RIGHT_RECV, 0, 0), "derive r1");
+
+    expect_eq(syscall(SYS_REVOKE, s1, 0, 0, 0), 0, "revoke s1 subtree");
+    expect_eq(
+        syscall(SYS_SEND, s2, [0u64; 4].as_ptr() as usize, 0, 0),
+        ERR_BADF,
+        "revoked child cap must be invalid",
+    );
+    let msg = [0x11u64, 0x22, 0x33, 0x44];
+    expect_eq(
+        syscall(SYS_SEND, s1, msg.as_ptr() as usize, 0, 0),
+        0,
+        "revoke root cap must remain usable",
+    );
+    let mut got = [0u64; 4];
+    expect_eq(
+        syscall(SYS_RECV, r1, got.as_mut_ptr() as usize, 0, 0),
+        0,
+        "unrelated sibling cap must remain usable",
+    );
+    if got != msg {
+        fail("revoke delivered message mismatch");
+    }
+
+    let s3 = must(syscall(SYS_DERIVE, s1, RIGHT_SEND, 0, 0), "derive s3");
+    expect_eq(syscall(SYS_REVOKE, ep, 0, 0, 0), 0, "revoke ep subtree");
+    expect_eq(
+        syscall(SYS_SEND, s1, msg.as_ptr() as usize, 0, 0),
+        ERR_BADF,
+        "revoked s1 must be invalid",
+    );
+    expect_eq(
+        syscall(SYS_SEND, s3, msg.as_ptr() as usize, 0, 0),
+        ERR_BADF,
+        "revoked transitive s3 must be invalid",
+    );
+    expect_eq(
+        syscall(SYS_RECV, r1, got.as_mut_ptr() as usize, 0, 0),
+        ERR_BADF,
+        "revoked sibling r1 must be invalid",
+    );
+    // The cap on which revoke was invoked survives and still owns the object.
+    expect_eq(
+        syscall(SYS_SEND, ep, msg.as_ptr() as usize, 0, 0),
+        0,
+        "ep root remains usable",
+    );
+    expect_eq(
+        syscall(SYS_RECV, ep, got.as_mut_ptr() as usize, 0, 0),
+        0,
+        "ep root can receive",
+    );
+    delete_cap(ep, "delete revoke endpoint");
+    done("capability revoke tree");
+}
+
+fn test_preemption_pair() {
+    log("init: preemption pair begin\n");
+    let a = spawn(SPINNER_IMG, 200_000_000);
+    let b = spawn(SPINNER_IMG, 500_000);
+    let sa = wait_status(a.1);
+    let sb = wait_status(b.1);
+    if sa != 0 || sb != 0 {
+        fail("spinner exit status");
+    }
+    cleanup_task(b.1, b.0);
+    cleanup_task(a.1, a.0);
+    done("preemption pair");
+}
+
+fn test_fault_probes() {
+    let p0 = spawn(PROBE_IMG, 0);
+    let p1 = spawn(PROBE_IMG, 1);
+    let s0 = wait_status(p0.1);
+    let s1 = wait_status(p1.1);
+    let low0 = (s0 & 0xffff_ffff) as usize;
+    let low1 = (s1 & 0xffff_ffff) as usize;
+    if status_kind(s0) != STATUS_FAULTED || low0 != 13 {
+        fail("probe0 load fault status");
+    }
+    if status_kind(s1) != STATUS_FAULTED || low1 != 15 {
+        fail("probe1 store fault status");
+    }
+    // A dead TCB with a parent cap is a zombie: wait is repeatable.
+    let again = wait_status(p0.1);
+    if again != s0 {
+        fail("zombie wait status changed");
+    }
+    cleanup_task(p0.1, p0.0);
+    cleanup_task(p1.1, p1.0);
+    done("fault isolation and zombie status");
+}
+
+fn test_task_lifecycle() {
+    let c = load_task(CHILD_IMG, 42);
+    start_task(c.1, "child start");
+    let st = wait_status(c.1);
+    if st != status_exit(42) {
+        fail("child exit code/status");
+    }
+    if wait_status(c.1) != st {
+        fail("second wait on exited zombie");
+    }
+    cleanup_task(c.1, c.0);
+    done("child exit and wait");
+
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "kill notif");
+    let w = load_task(WAITER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, w.1, 0, n, RIGHT_WAIT),
+        0,
+        "grant waiter cap",
+    );
+    start_task(w.1, "waiter start");
+    yield_times(100);
+    expect_eq(syscall(SYS_TASK_KILL, w.1, 0, 0, 0), 0, "kill blocked waiter");
+    let st = wait_status(w.1);
+    if status_kind(st) != STATUS_KILLED {
+        fail("blocked waiter kill status");
+    }
+    cleanup_task(w.1, w.0);
+    delete_cap(n, "delete kill notif");
+    done("blocked task kill");
+
+    let s = load_task(SPINNER_IMG, 300_000_000);
+    start_task(s.1, "kill spinner start");
+    yield_times(3);
+    expect_eq(syscall(SYS_TASK_KILL, s.1, 0, 0, 0), 0, "kill running spinner");
+    let st = wait_status(s.1);
+    if status_kind(st) != STATUS_KILLED {
+        fail("running spinner kill status");
+    }
+    cleanup_task(s.1, s.0);
+    done("running task kill");
+}
+
+fn test_notifications_and_cross_task_revoke() {
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "notify create");
+    expect_eq(
+        syscall(SYS_NOTIFY_SIGNAL, n, 0, 0, 0),
+        ERR_INVAL,
+        "zero bits signal",
+    );
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n, 0x5, 0, 0), 0, "signal bits 5");
+    let mut word = 0u64;
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT, n, &mut word as *mut u64 as usize, 0, 0),
+        0,
+        "nonblocking wait of pending word",
+    );
+    if word != 0x5 {
+        fail("notification word mismatch");
+    }
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n, 0x2, 0, 0), 0, "signal bits 2");
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT, n, &mut word as *mut u64 as usize, 0, 0),
+        0,
+        "second wait",
+    );
+    if word != 0x2 {
+        fail("second notification word mismatch");
+    }
+    delete_cap(n, "delete pure notif");
+
+    // Blocking receiver: wait until the waiter is parked, then signal it.
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "notify create 2");
+    let w = load_task(WAITER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, w.1, 0, n, RIGHT_WAIT),
+        0,
+        "grant notification wait cap",
+    );
+    start_task(w.1, "notify waiter start");
+    yield_times(50);
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n, 0x10, 0, 0), 0, "wake waiter");
+    let st = wait_status(w.1);
+    if st != 0 {
+        fail("notify waiter exit status");
+    }
+    cleanup_task(w.1, w.0);
+    delete_cap(n, "delete notify 2");
+    done("notifications");
+
+    // Revoke across tasks. If the waiter already blocked, its wait reference
+    // keeps the notification alive and the signal wakes it; if it has not yet
+    // entered the syscall, its first lookup must fail immediately. The waiter
+    // accepts both valid interleavings and either way verifies ERR_BADF.
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "revoke notif");
+    let w = load_task(WAITER_IMG, 1);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, w.1, 0, n, RIGHT_WAIT),
+        0,
+        "grant revocable waiter cap",
+    );
+    start_task(w.1, "revocable waiter start");
+    yield_times(50);
+    expect_eq(syscall(SYS_REVOKE, n, 0, 0, 0), 0, "revoke across tasks");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n, 0x20, 0, 0), 0, "signal after revoke");
+    let st = wait_status(w.1);
+    if st != 0 {
+        fail("revoked waiter exit status");
+    }
+    cleanup_task(w.1, w.0);
+    delete_cap(n, "delete revoke notif");
+    done("cross-task revoke");
+}
+
+fn test_memory_and_reclaim() {
+    let as1 = as_create();
+    let as2 = as_create();
+    let f = frame_alloc();
+    let mut pattern = [0u8; 64];
+    for i in 0..pattern.len() {
+        pattern[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
+    }
+    expect_eq(
+        syscall(SYS_FRAME_WRITE, f, pattern.as_ptr() as usize, pattern.len(), 0),
+        0,
+        "frame write pattern",
+    );
+    expect_eq(
+        syscall(SYS_FRAME_WRITE, f, pattern.as_ptr() as usize, 1, PAGE),
+        ERR_INVAL,
+        "frame write past end",
+    );
+    expect_eq(
+        syscall(SYS_FRAME_WRITE, f, 0x1000, 8, 0),
+        ERR_FAULT,
+        "frame write invalid user source",
+    );
+
+    let fro = must(syscall(SYS_DERIVE, f, RIGHT_READ, 0, 0), "derive read-only frame");
+    expect_eq(
+        syscall(SYS_MAP, as1, fro, VA_DATA, PROT_READ | PROT_WRITE),
+        ERR_PERM,
+        "read-only frame cap cannot map writable",
+    );
+    expect_eq(
+        syscall(SYS_MAP, as1, f, VA_DATA, 0),
+        ERR_INVAL,
+        "empty protection must fail",
+    );
+    map_page(as1, f, VA_DATA, PROT_READ | PROT_WRITE, "map data1");
+    expect_eq(
+        syscall(SYS_MAP, as1, f, VA_DATA, PROT_READ),
+        ERR_INVAL,
+        "duplicate mapping must fail",
+    );
+    expect_eq(
+        syscall(SYS_MAP, as1, f, 0x8000_0000, PROT_READ),
+        ERR_INVAL,
+        "kernel area map must fail",
+    );
+    expect_eq(
+        syscall(SYS_MAP, as1, f, VA_DATA + 1, PROT_READ),
+        ERR_INVAL,
+        "unaligned map must fail",
+    );
+    map_page(as1, f, VA_DATA2, PROT_READ, "map data2");
+    map_page(as2, f, VA_DATA3, PROT_READ | PROT_WRITE, "map data3");
+
+    expect_eq(syscall(SYS_UNMAP, as1, VA_DATA2, 0, 0), 0, "unmap data2");
+    expect_eq(
+        syscall(SYS_UNMAP, as1, VA_DATA2, 0, 0),
+        ERR_NOENT,
+        "double unmap must fail",
+    );
+    expect_eq(
+        syscall(SYS_PROTECT, as1, VA_DATA, PROT_READ, 0),
+        0,
+        "protect RW to R",
+    );
+    expect_eq(
+        syscall(SYS_PROTECT, as1, VA_DATA, PROT_READ | PROT_WRITE, 0),
+        ERR_PERM,
+        "protect cannot regain W",
+    );
+    expect_eq(
+        syscall(SYS_PROTECT, as1, VA_DATA, PROT_READ | PROT_EXEC, 0),
+        ERR_PERM,
+        "protect cannot add X",
+    );
+    expect_eq(
+        syscall(SYS_PROTECT, as1, VA_DATA, 0, 0),
+        ERR_INVAL,
+        "protect to empty must fail",
+    );
+    expect_eq(syscall(SYS_UNMAP, as1, VA_DATA, 0, 0), 0, "unmap data1");
+    delete_cap(fro, "delete read-only frame cap");
+    delete_cap(f, "delete frame cap");
+    // Dropping the AS caps destroys page tables and releases VA_DATA3's frame.
+    delete_cap(as1, "delete as1");
+    delete_cap(as2, "delete as2");
+
+    // 600 rounds exceed the 512-page physical arena: every kind of resource
+    // must be recycled or the allocator would run out before the loop ends.
+    for _ in 0..STRESS_ROUNDS {
+        let a = as_create();
+        delete_cap(a, "stress delete as");
+    }
+    let st_as = as_create();
+    for _ in 0..STRESS_ROUNDS {
+        let fr = frame_alloc();
+        map_page(st_as, fr, VA_DATA, PROT_READ | PROT_WRITE, "stress map");
+        expect_eq(syscall(SYS_UNMAP, st_as, VA_DATA, 0, 0), 0, "stress unmap");
+        delete_cap(fr, "stress delete frame cap");
+    }
+    delete_cap(st_as, "stress delete as");
+    for _ in 0..STRESS_ROUNDS {
+        let (as_h, tcb) = load_task(CHILD_IMG, 0);
+        start_task(tcb, "stress task start");
+        if wait_status(tcb) != 0 {
+            fail("stress child status");
+        }
+        cleanup_task(tcb, as_h);
+    }
+    done("memory, frames and task lifecycle reclaim");
+}
+
+fn test_irq_bookkeeping() {
+    // QEMU virt UART0 is PLIC source 10. This checks allocation/exclusivity
+    // and that the IRQ notification can be acknowledged; actual device
+    // activity is a driver concern outside this headless smoke test.
+    let irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "irq create");
+    expect_eq(
+        syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0),
+        ERR_BUSY,
+        "duplicate irq binding",
+    );
+    expect_eq(
+        syscall(SYS_IRQ_CREATE, AUTH, 0, 0, 0),
+        ERR_INVAL,
+        "irq 0 is reserved",
+    );
+    expect_eq(syscall(SYS_NOTIFY_ACK, irq, 0, 0, 0), 0, "ack irq notification");
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "plain notif for ack");
+    expect_eq(
+        syscall(SYS_NOTIFY_ACK, n, 0, 0, 0),
+        ERR_INVAL,
+        "ack on non-IRQ notification",
+    );
+    delete_cap(n, "delete plain notif");
+    delete_cap(irq, "delete irq notification");
+    done("irq delegation bookkeeping");
 }
 
 #[no_mangle]
@@ -41,101 +647,14 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     log_dec(hart as usize);
     log("\n");
 
-    // Every task starts with an empty capability table.
-    let req = syscall(SYS_ENDPOINT, 0, 0, 0, 0);
-    let rep = syscall(SYS_ENDPOINT, 0, 0, 0, 0);
-    if req < 0 || rep < 0 {
-        fail("endpoint creation");
-    }
-    let echo_recv = syscall(SYS_DERIVE, req as usize, RIGHT_RECV, 0, 0);
-    let echo_send = syscall(SYS_DERIVE, rep as usize, RIGHT_SEND, 0, 0);
-    if echo_recv < 0 || echo_send < 0 {
-        fail("rights reduction");
-    }
-
-    // A receive-only handle on req must not be accepted for sending, even
-    // though init also owns the original full-rights handle to that endpoint.
-    let probe_msg = [0u64; 4];
-    let rc = syscall(SYS_SEND, echo_recv as usize, probe_msg.as_ptr() as usize, 0, 0);
-    if rc != ERR_PERM {
-        fail("send-right enforcement");
-    }
-    // A send-only handle on rep must not be accepted for receiving.
-    let rc = syscall(SYS_RECV, echo_send as usize, probe_msg.as_ptr() as usize, 0, 0);
-    if rc != ERR_PERM {
-        fail("recv-right enforcement");
-    }
-    log("init: capability rights enforced\n");
-
-    // A pointer to an unmapped user address and a pointer to RX user code
-    // must both be rejected by explicit page-table checks in S-mode.
-    let rc = syscall(SYS_SEND, req as usize, 0x1000, 0, 0);
-    if rc != ERR_FAULT {
-        fail("unmapped send buffer");
-    }
-    let rc = syscall(SYS_RECV, rep as usize, CODE_BASE, 0, 0);
-    if rc != ERR_FAULT {
-        fail("read-only receive buffer");
-    }
-    log("init: invalid pointers rejected\n");
-
-    // Two deliberately misbehaving tasks: one reads a kernel page (load page
-    // fault) and one stores into its own RX code page (store page fault).
-    // The kernel must kill only these tasks and keep init/echo running.
-    let probe0 = syscall(SYS_SPAWN, IMAGE_PROBE, NO_CAP, NO_CAP, 0);
-    let probe1 = syscall(SYS_SPAWN, IMAGE_PROBE, NO_CAP, NO_CAP, 1);
-    if probe0 < 0 || probe1 < 0 {
-        fail("probe spawn");
-    }
-    let echo = syscall(SYS_SPAWN, IMAGE_ECHO, echo_recv as usize, echo_send as usize, 0);
-    if echo < 0 {
-        fail("echo spawn");
-    }
-
-    let mut sent = [[0u64; 4]; 3];
-    for i in 0..3 {
-        sent[i][0] = i as u64 + 1;
-        sent[i][1] = 0x1000 + (i as u64) * 7;
-        sent[i][2] = 0xDEAD_BEEF_0000_0000 | (i as u64);
-        sent[i][3] = 0x5555_5555_0000_0000 | ((i as u64) << 8) | 0x3c;
-    }
-
-    // Send three requests. The second send blocks while the one-slot request
-    // mailbox is full, exercising sender blocking, receiver wakeup and FIFO
-    // promotion of the blocked sender's message.
-    for i in 0..3 {
-        let rc = syscall(SYS_SEND, req as usize, sent[i].as_ptr() as usize, 0, 0);
-        expect_zero(rc, "send request");
-    }
-
-    for i in 0..3 {
-        let mut got = [0u64; 4];
-        let rc = syscall(SYS_RECV, rep as usize, got.as_mut_ptr() as usize, 0, 0);
-        expect_zero(rc, "receive reply");
-        let m = sent[i];
-        let expected = [
-            m[0],
-            m[1] ^ 0xFFFF_FFFF,
-            m[2].wrapping_add(m[0]),
-            m[3] ^ 0xa5a5_5a5a_a5a5_5a5a,
-        ];
-        if got != expected {
-            log("init: FAILED reply mismatch\n");
-            exit(2);
-        }
-        if i == 0 {
-            log("init: echo reply 0 verified\n");
-        } else if i == 1 {
-            log("init: echo reply 1 verified\n");
-        } else {
-            log("init: echo reply 2 verified\n");
-        }
-    }
-    log("init: echo replies verified\n");
-
-    let bye = [SHUTDOWN_MAGIC, 0, 0, 0];
-    let rc = syscall(SYS_SEND, req as usize, bye.as_ptr() as usize, 0, 0);
-    expect_zero(rc, "shutdown send");
+    test_rights_and_echo();
+    test_capability_revoke_tree();
+    test_preemption_pair();
+    test_fault_probes();
+    test_task_lifecycle();
+    test_notifications_and_cross_task_revoke();
+    test_memory_and_reclaim();
+    test_irq_bookkeeping();
 
     log("init: all checks passed\n");
     exit(0)
