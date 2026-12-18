@@ -1,6 +1,7 @@
 //! Bounded capability-endpoint state for single-host services.
 //! Enable `std` for the endpoint runtime and host-facing handles.
-//! The model contains no boot support, virtual memory, scheduling or RPC.
+//! This library is the host-side component. The bootable RV64 microkernel
+//! lives in `kernel/` and is documented in `docs/MICROKERNEL.md`.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;

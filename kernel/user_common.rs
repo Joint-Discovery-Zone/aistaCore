@@ -1,0 +1,49 @@
+//! Common user-mode startup and syscall gateway.
+//! Included as a module by each user image. The kernel sets sp and a0 before
+//! `sret`; this image never links libstd, libc, or kernel symbols.
+use core::arch::{asm, global_asm};
+use aista_abi::*;
+
+global_asm!(
+    r#"
+.section .text.init, "ax"
+.balign 4
+.globl _start
+_start:
+    call service_main
+1:
+    j 1b
+"#
+);
+
+/// Enter S-mode through `ecall`. a0 carries arguments and the signed return value.
+#[inline(never)]
+pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a7") n,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+/// Copy a borrowed byte string into the kernel log. No trailing NUL is needed.
+pub fn log(text: &str) {
+    let _ = syscall(SYS_LOG, text.as_ptr() as usize, text.len(), 0, 0);
+}
+
+/// Terminate this task. The kernel does not return to user mode afterward.
+pub fn exit(code: usize) -> ! {
+    let _ = syscall(SYS_EXIT, code, 0, 0, 0);
+    loop {
+        unsafe { asm!("ebreak") };
+    }
+}
+

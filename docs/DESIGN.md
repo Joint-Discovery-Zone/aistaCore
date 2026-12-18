@@ -1,3 +1,5 @@
+> 范围说明：本文档描述仓库根目录 `src/` 中供宿主使用的有界端点状态机库（0.1）及其契约，不是 `kernel/` 中可启动的 RV64 裸机微内核设计。裸机实现、ABI 与 QEMU 验证见 [MICROKERNEL.md](MICROKERNEL.md)。
+
 # aistaCore 端点内核设计与实现契约（0.1）
 
 ## 外观与边界

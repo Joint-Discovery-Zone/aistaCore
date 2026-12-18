@@ -1,18 +1,71 @@
 # aistaCore
 
-这是一个有界的 Rust 消息端点状态机，可作为宿主内内核服务的组件。它不是可启动的操作系统，也不包含 CPU 调度、分页、中断、ELF 加载、地址空间隔离或系统调用 ABI。当前不声明与 seL4 的兼容性。
+aistaCore 现在包含一个**可在 QEMU RISC-V 64 `virt` 上真实启动的 Rust 微内核原型**。它在 S-mode 管理 Sv39 独立地址空间、任务、陷阱和能力端点 IPC，在 U-mode 运行三个不链接 libstd/libc 的用户镜像：验收程序 `init`、回显服务 `echo` 和故障探针 `probe`。
 
-## 模型
+> 这是一个单核、协作式、固定资源上限的教学/原型内核，不是 Linux/POSIX 兼容内核，也未经过形式化验证。详细设计、内存布局、ABI 与限制见 [docs/MICROKERNEL.md](docs/MICROKERNEL.md)。
 
-- `Task` 是由宿主管理的身份与能力表；`TaskId` 不是 CPU 上下文。`spawn` 只分配记录，不运行代码。
-- 队列端点将 Reader（消费）与 Writer（生产）分开；接收者按 FIFO 共享消息。错误角色返回 `NoRight`，已删除的句柄返回 `Stale`。没有 blocking、RPC、能力复制或句柄转移 API。
-- `Message` 存储字节与用户 tag。`take` 将正文移出，重复导出不返回原字节。发送被拒绝时正文与 tag 保留；发送成功后不保留副本。接收返回自己的 `Vec<u8>`，不绑定调用者拥有的缓冲区。
-- 每个端点的代次在旧对象释放并复用索引后递增，使旧 Reader/Writer 失效；无关端点不受影响。Reader 别名会保持端点的队列容量，不会保持 Writer 权限。删除最后一个句柄后释放剩余队列并扣回消息计量。表槽不回收，但每任务最多消耗 Reader、Writer 两格槽容量；回收后的端点不释放表配额。
-- `Limits` 限制任务、每任务句柄表、端点、单条消息字节和全局排队消息条数。`std` 导出 `System`、`Service`、`Reader` 和 `Writer`，表中操作由互斥锁串行化；`Service` 提供收发与退役操作。库没有跨进程隔离：宿主必须控制谁可取得 `System` 和消息内容。默认特性只导出模型类型，不包含端点运行时；启用 `--features std` 才包含宿主状态机。`no_std` 构建不需要宿主运行时。
+## 快速开始
 
-## 验证范围
+依赖：`rustc` 及 `riscv64gc-unknown-none-elf` 目标库（`rustup target add riscv64gc-unknown-none-elf`）、`ld.lld`、`riscv64-linux-gnu-objcopy`、`qemu-system-riscv64`。不需要 Cargo 或 crates.io 依赖。
 
-从仓库根目录运行：
+```sh
+# 使用已安装 riscv64gc-unknown-none-elf 目标库的 rustc（该库随 rustup 目标安装）
+# 编译内核、ABI 与三个用户镜像到 target/qemu/
+kernel/build-standalone.sh
+
+# 一键启动 QEMU，并对串口输出做断言
+kernel/test-qemu.sh
+
+# 可选：使用独立的 RV64 无标准库 rustc/sysroot
+# RUSTC=/path/to/rustc AISTA_NONE_SYSROOT=/path/to/sysroot kernel/test-qemu.sh
+# 本工作区交付实测命令（本地预置的 1.85.1 编译器，自动匹配本地 sysroot）：
+# RUSTC=/tmp/aista-rust-1.85.1-x86/tool/bin/rustc kernel/test-qemu.sh
+```
+
+本工作区已用 rustc 1.85.1、QEMU 8.2.2 / OpenSBI 1.3 实测通过；`AISTA_NONE_SYSROOT` 也可指向任意含 `lib/rustlib/riscv64gc-unknown-none-elf/lib` 的 sysroot。`kernel/test-qemu.sh` 退出码 0 且尾部出现以下内容即表示验收通过：
+
+```text
+aistaCore: QEMU RV64 microkernel
+init: user mode online
+init: capability rights enforced
+init: invalid pointers rejected
+aista: fault task=1 cause=13 stval=0x80200000 pc=0x4000004e
+aista: fault task=2 cause=15 stval=0x40000000 pc=0x4000007e
+echo: first reply sent
+init: echo reply 0 verified
+init: echo reply 1 verified
+init: echo reply 2 verified
+init: echo replies verified
+init: all checks passed
+aista: exit task=0 code=0
+echo: shutdown received
+aista: exit task=3 code=0
+AISTA_DONE exited=2 faulted=2 status=0
+```
+
+## 微内核已实现的内容
+
+- **启动**：`_start` → 清零 `.bss` → `kmain` 安装 `stvec`、装载 `init`、设置 `satp`、`sret` 到 U-mode；OpenSBI 提供 SBI 控制台与关机。
+- **地址空间**：每任务独立 Sv39 根页表；S-mode 仅能看到 1 GiB RAM 恒等叶；用户代码映射 U/R/X、用户栈映射 U/R/W；内核对所有用户指针做显式页表遍历与权限检查，数据逐字节复制。
+- **陷阱**：完整保存/恢复通用寄存器与 `sepc/sstatus/scause/stval`；`ecall` 是唯一 U→S 入口；用户态缺页只终止当前任务，其他任务继续；S-mode 异常视为内核缺陷。
+- **调度与任务**：固定 4 个任务槽，非抢占轮转；`yield`、阻塞收发、退出和故障是调度点；无活跃任务且存在阻塞者时报告死锁并关机。
+- **能力与 IPC**：8 个端点；每任务 8 格能力表；`RIGHT_SEND`/`RIGHT_RECV` 可降权派生、不可放大；32 字节复制消息；邮箱、阻塞发送者 FIFO 提升、阻塞接收唤醒；`SYS_NB_RECV` 非阻塞查询。
+- **验收**：`init` 验证反向权限被拒、非法收发缓冲区被拒、三个端到端 echo 往返、两个探针分别触发加载/存储缺页且不拖垮服务，最后经 SBI 正常关机。
+
+设计文档：[docs/MICROKERNEL.md](docs/MICROKERNEL.md)。代码在 [kernel/](kernel/)：`main.rs`（内核）、`abi.rs`（ABI）、`users/{init,echo,probe}.rs`（用户镜像）、`build-standalone.sh` 与 `test-qemu.sh`。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `kernel/` | RV64 裸机微内核、ABI、用户镜像、链接脚本、构建与 QEMU 测试脚本 |
+| `docs/MICROKERNEL.md` | 微内核设计与实现说明 |
+| `src/`, `Cargo.toml`, `docs/DESIGN.md` | 原有的宿主内 Rust 消息端点状态机库及其文档；与 `kernel/` 独立，仍可作为库组件使用 |
+| `docs/KOKORA_AUDIT.md`, `docs/kokora/` | 对 KokoraCore ABI 提案与现有源码的对照记录，作为历史参考保留 |
+
+## 原有宿主端点库（0.1）
+
+`src/` 中的库是有界的 Rust 消息端点状态机，可作为宿主内内核服务组件；它不包含 CPU 调度、分页或系统调用 ABI。其原有验证命令仍从仓库根目录运行：
 
 ```sh
 cargo test --offline --features std --lib
@@ -20,4 +73,4 @@ cargo clippy --offline --all-targets --all-features -- -D warnings
 cargo check --offline --no-default-features
 ```
 
-测试覆盖读写权限、正文移动与转移、队列配额、拒绝不修改消息、端点释放和宿主接口。`no_std` 检查者为模型类型提供 allocator。这些检查不等价于内核隔离、并发竞争、中断上下文、内存分配失败或硬件安全性证明。还未实现陷入内核态的接口，也不提供可运行镜像。
+该库的测试不等价于 `kernel/` 的裸机隔离测试；裸机验收以上文 `kernel/test-qemu.sh` 的 QEMU 串口断言为准。

@@ -1,2 +1,5 @@
 /target
 /services/*/target
+
+# Locally supplied Rust target sysroot; not part of the source distribution
+/vendor/

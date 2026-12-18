@@ -1,0 +1,159 @@
+# aistaCore RV64 微内核：设计与实现
+
+本文描述 `kernel/` 中可实际启动的 aistaCore 0.2 原型。它是一份**单核、协作式、固定资源上限的教学/原型微内核**：在 QEMU `riscv64 virt` 上由 OpenSBI 以 S-mode 引导，运行独立地址空间中的 U-mode 任务，通过能力句柄进行同步消息 IPC。它不是 Linux/POSIX 兼容内核，也没有经过形式化验证或安全认证。
+
+## 1. 边界与可信计算基（TCB）
+
+内核只保留四类机制：
+
+1. **内存**：物理页分配、Sv39 地址空间、用户指针显式校验与数据复制。
+2. **执行**：任务装载、唯一的内核入口 `ecall`、陷阱保存/恢复、协作式调度。
+3. **通信**：端点、32 字节消息、发送/接收阻塞与唤醒、能力句柄。
+4. **最小控制台**：内核日志与关机，经 SBI 调用固件。
+
+内核约 900 行 Rust（`#![no_std]`、无 alloc、无外部依赖），加上 ABI 与三段启动汇编。用户镜像由同一份 `abi.rs` 定义调用号，不链接 libstd、libc 或任何内核符号。SBI 固件与内核是 TCB；`init` 是初始信任根，因为它拥有唯一可创建任务的权限。
+
+没有实现：多核、定时器抢占、中断驱动设备、用户态 ELF 解析器、页交换/缺页按需分配、文件系统、网络、fork/exec 兼容语义、RPC 回复能力、能力撤销、审计等。
+
+## 2. 启动与内存布局
+
+`qemu-system-riscv64 -machine virt -bios default` 将 OpenSBI 放在 `0x80000000`，并把控制权交给 `0x80200000` 的内核 `_start`。`_start` 设置 16 KiB 内核陷阱栈，清零 `.bss`，进入 `kmain`：安装 `stvec`、装载 `init`、写入 `satp`、恢复 init 的陷阱帧并 `sret` 到 U-mode。
+
+| 区域 | 虚拟/物理地址 | 权限与用途 |
+|---|---|---|
+| OpenSBI | `0x80000000`–`0x80200000` | M-mode 固件 |
+| 内核镜像 | `0x80200000` 起，LMA 同址 | S-mode RX/R |
+| 内核静态数据 | `.bss`，`__bss_start`–`__bss_end` | S-mode 栈、任务表、端点表、页帧池 |
+| 内核直接映射 | `0x80000000`–`0xBFFFFFFF`，根页表 `root[2]` | 1 GiB 叶，R/W/X 且 U=0：S-mode 恒等访问 |
+| 用户代码 | `0x40000000` 起，最多 4 页 | U、R、X；无写权限 |
+| 用户栈 | `0x4FFFC000`–`0x50000000`，4 页 | U、R、W；无执行权限 |
+| 用户可寻址范围 | `0x0000000000`–`0x3FFFFFFFFF`（38 位） | Sv39 低半区；每任务一套根/中间页表 |
+
+**每个任务有独立的 Sv39 根页表**。`create_address_space` 分配根页并放置 S-only 的 RAM 恒等叶；`map_user` 只允许在 VPN[2] ≠ 2 的用户区分配三级页表并写入 U 叶。装载时把镜像页从内核缓冲区复制到各自物理页并映射成 RX，栈映射成 RW；不同任务的相同 VA 指向不同物理页。切换任务时写 `satp` 并执行 `sfence.vma`。
+
+### 软件地址校验
+
+RISC-V S-mode 不启用 SUM，内核无法直接解引用 U 页；同时内核仍显式校验每个用户指针：`translate_user(task, va, write)` 遍历该任务页表，拒绝空项、非叶项、缺少 U 位、无读/写权限的页，并拒绝越过 38 位 VA 范围与地址回绕。`copy_from_user` 只读校验后的物理页，`copy_to_user` 先整体校验写权限、再逐字节写入并以 `fence rw, rw` 排序。所有内核/用户数据交换都经过内核栈或端点缓冲区，用户任务之间没有共享映射。
+
+## 3. 任务与调度
+
+固定 `MAX_TASKS = 4`，槽 0 是 init，槽 1–3 供其派生。每个任务保存：状态、根页表、`TrapFrame`（x0–x31、`sepc`、`sstatus`、`scause`、`stval`，288 字节）和 8 格能力表。任务状态：
+
+- `Unused`：未使用；
+- `Ready`：可运行；
+- `Running`：当前任务；
+- `BlockedSend { ep, msg }`：端点邮箱已满，线程阻塞并把消息副本留在内核；
+- `BlockedRecv { ep, ptr }`：端点邮箱空，阻塞等待下一条消息；
+- `Dead { code }` / `Faulted`：已退出或因非法访问被隔离终止。
+
+调度是**非抢占的轮转**：仅在 `SYS_YIELD`、阻塞或退出/故障时重新选择，从当前任务的下一个槽开始找第一个 `Ready`。当没有 `Ready` 任务且仍有阻塞者时打印 `AISTA_DEADLOCK` 并关机；否则汇总 `AISTA_DONE exited=… faulted=… status=…`。没有时钟中断，所以一个死循环的 U-mode 任务会占住 CPU；这是原型边界，不是疏漏。
+
+## 4. 陷阱与故障隔离
+
+`stvec` 指向 4 字节对齐的 `trap_vector`。入口把用户 `sp` 与 `sscratch` 交换到内核栈，保存 31 个通用寄存器和 `sepc/sstatus/scause/stval`，以 `a0 = 帧指针` 调用 Rust `trap_handler`。
+
+- **`cause == 8`（U-mode ecall）**：分发系统调用，写入 `a0` 返回值；RISC-V 的 `sepc` 指向 ecall 本身，因此内核把保存的 `sepc` 加 4 再返回或挂起，防止重复执行同一条 ecall。
+- **其他 U-mode 异常（如缺页、非法指令）**：只把当前任务标成 `Faulted`，打印 cause、`stval`、`pc`，随后调度其他任务；该任务的页表与能力不再被运行。内核没有尝试修复或重启它。
+- **S-mode 异常**：视为内核缺陷，打印诊断并 panic。
+
+`trap_restore` 从帧恢复 `sepc`，把 `sstatus` 设为 `SPP=0, SPIE=1, SIE=0, SUM=0`（返回 U-mode 且暂时关中断），恢复寄存器与用户 `sp` 后 `sret`。因为调度点是陷阱出口，上下文切换就是换 `satp` 与换栈上的陷阱帧，不需要另外的汇编协程切换器。
+
+QEMU 实测证明了两条硬件边界：
+
+- probe 任务从 U-mode 读取内核地址 `0x80200000` → `cause=13`（load page fault），`stval=0x80200000`；内核与 init 继续运行。
+- probe 任务向自己代码页 `0x40000000` 写入 → `cause=15`（store page fault），`stval=0x40000000`；text 页只读生效。
+
+## 5. 能力与端点 IPC
+
+### 能力表
+
+每个任务启动时能力表为空。`SYS_ENDPOINT` 创建端点并返回一个全权限（`RIGHT_SEND|RIGHT_RECV`）句柄。能力是每任务 8 格的句柄；句柄只能由内核写入。`SYS_DERIVE(old, rights)` 只能生成原权限的子集，不能放大权限；`SYS_SPAWN(image, cap0, cap1, arg)` 由 init 调用，把指定句柄复制进新任务的槽 0/1。能力没有撤销或传递协议，句柄号不复用（每任务上限内）。
+
+内核在每次 `SYS_SEND/SYS_RECV` 都重新从调用者能力表查句柄并检查权限位：只有 RECV 的句柄不能发送，只有 SEND 的句柄不能接收；未知/空句柄返回 `ERR_BADF`，权限不足返回 `ERR_PERM`。系统调用本身是全局的：任何 U 任务都可以创建端点、派生自身权利或创建探针任务（`SYS_SPAWN` 实际上仅 init 可用，返回 `ERR_PERM`）。
+
+### 消息与阻塞语义
+
+`MAX_ENDPOINTS = 8`，每端点有一个 32 字节邮箱（4 个 `u64`）。消息总是被复制：内核先把发送者缓冲区复制到自己的 `Message`，接收时再写入接收者校验过的缓冲区。不共享页面。
+
+同步语义：
+
+1. **发送**：若该端点有阻塞接收者，直接把复制后的消息投递给它、唤醒接收者；否则若邮箱空，入邮箱立即成功；否则发送者转为 `BlockedSend` 并保留消息副本。
+2. **接收**：若邮箱有消息，复制给调用者并清空邮箱；随后若存在 `BlockedSend`，把最早阻塞发送者的消息提升进邮箱、唤醒该发送者，从而保持 FIFO 消息顺序。邮箱空且有阻塞发送者时直接交付（防御性路径）；邮箱空且无发送者时，非阻塞 `SYS_NB_RECV` 返回 `ERR_AGAIN`，阻塞 `SYS_RECV` 进入 `BlockedRecv`。
+3. **指针校验时机**：阻塞接收在挂起前就校验接收缓冲区可写；唤醒时缓冲区属于同一任务同一地址空间，不再失效。非法指针立即返回 `ERR_FAULT`，不阻塞。
+4. **退出**：`SYS_EXIT` 记录退出码；最后一个任务离开后停止机器。阻塞任务若永远得不到配对，会以 `AISTA_DEADLOCK` 结束而不是挂死。
+
+### 系统调用 ABI（`aista_abi` v1）
+
+调用号在 `a7`，参数 `a0`–`a3`，返回值写入 `a0`（`isize`，负值为错误）。
+
+| 号 | 名称 | 参数 | 返回 |
+|---|---|---|---|
+| 1 | `SYS_LOG` | `a0=ptr, a1=len≤512` | 0 或 `ERR_FAULT/ERR_INVAL` |
+| 2 | `SYS_EXIT` | `a0=code` | 不返回 |
+| 3 | `SYS_YIELD` | — | 0（让出并重新调度） |
+| 4 | `SYS_ENDPOINT` | — | 新端点全权限句柄或 `ERR_NOMEM` |
+| 5 | `SYS_DERIVE` | `a0=old_handle, a1=rights` | 新句柄或错误 |
+| 6 | `SYS_SPAWN` | `a0=image, a1=cap0, a2=cap1, a3=arg` | 任务槽号或错误 |
+| 7 | `SYS_SEND` | `a0=handle, a1=ptr` | 0 或错误（可能阻塞） |
+| 8 | `SYS_RECV` | `a0=handle, a1=ptr` | 0 或错误（可能阻塞） |
+| 9 | `SYS_NB_RECV` | 同 RECV | 0、`ERR_AGAIN` 或错误 |
+
+错误码：`ERR_PERM=-1`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BADF=-9`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。
+
+镜像选择子为固定的 `IMAGE_ECHO=1`、`IMAGE_PROBE=2`（init 内嵌为启动镜像 0）。镜像由 `include_bytes!` 链入内核，没有运行时文件系统或 ELF 解析。
+
+## 6. 随内核交付的三个 U-mode 镜像
+
+- **init**（`kernel/users/init.rs`）：创建请求/回复两个端点，派生 echo 的 recv-only 和 send-only 句柄；验证反向权利被拒；验证未映射地址与只读代码页作为收/发缓冲区被拒；派生两个故障探针与 echo；发送三条确定性消息并逐字验证四项变换（原值、按位取反、加序号、异或常量）；最后发送关机消息并退出 0。
+- **echo**（`kernel/users/echo.rs`）：只持有槽 0（请求端 RECV）和槽 1（回复端 SEND），循环接收、变换、回复；收到关机魔数后退出 0。
+- **probe**（`kernel/users/probe.rs`）：按 arg 故意执行一次非法读或非法写，预期永不返回。
+
+该 init 程序就是可重复的验收测试：它既验证权限/IPC/指针校验，也依赖内核对故障的隔离。
+
+## 7. 资源上限与取舍
+
+| 资源 | 数值 | 说明 |
+|---|---:|---|
+| 任务 | 4 | 1 init + 最多 3 子任务；退出后槽不回收 |
+| 端点 | 8 | 创建后不回收 |
+| 每任务能力 | 8 | 无撤销/删除 |
+| 消息 | 32 B | 固定复制，无零拷贝 |
+| 物理页池 | 128 页 = 512 KiB | bump 分配，无释放；镜像/页表/栈均来自此池 |
+| 用户代码 | ≤4 页 | 超过则 `load_task` 失败 |
+| 用户栈 | 4 页 | 0x4FFFC000 起向低地址增长 |
+
+这些上限让原型可在单核 QEMU 上做确定性验证，但限制通用性。下一步优先级应是：定时器中断与抢占、物理页回收、能力撤销与通知、用户态映像加载器、SMP 与并发锁、用户内存并发安全证明；在此之前不应把该原型用于多租户或生产隔离。
+
+## 8. 构建与验证
+
+需要 `rustc`（带 `riscv64gc-unknown-none-elf` 的 core/compiler_builtins）、`ld.lld`、`riscv64-linux-gnu-objcopy`、`qemu-system-riscv64`（含 OpenSBI `-bios default`）。`kernel/build-standalone.sh` 不需要 Cargo 或 crates.io；它只调用 rustc/lld/objcopy。若 rustc 的 sysroot 不在默认位置，用 `AISTA_NONE_SYSROOT` 指向含 `lib/rustlib/riscv64gc-unknown-none-elf/lib` 的 sysroot。
+
+```sh
+RUSTC=/path/to/rustc kernel/build-standalone.sh
+RUSTC=/path/to/rustc kernel/test-qemu.sh
+```
+
+产出：`target/qemu/kernel/kernel.elf`、`target/qemu/user/{init,echo,probe}.elf`、三个 `.bin` 与 `target/qemu/qemu-smoke.log`。`test-qemu.sh` 以 `qemu-system-riscv64 -machine virt -bios default -m 128M -smp 1 -display none -serial file:… -monitor none -kernel kernel.elf` 启动，要求 QEMU 经 SBI SRST 正常退出且串口断言全部通过；脚本还禁止出现 `init: FAILED`、`probe: survived`、内核 panic。
+
+2026-12-18 在本工作区实测（rustc 1.85.1, QEMU 8.2.2/OpenSBI 1.3）的串口核心内容：
+
+```text
+aistaCore: QEMU RV64 microkernel
+init: user mode online
+init: capability rights enforced
+init: invalid pointers rejected
+aista: fault task=1 cause=13 stval=0x80200000 pc=0x4000004e
+aista: fault task=2 cause=15 stval=0x40000000 pc=0x4000007e
+echo: first reply sent
+init: echo reply 0 verified
+init: echo reply 1 verified
+init: echo reply 2 verified
+init: echo replies verified
+init: all checks passed
+aista: exit task=0 code=0
+echo: shutdown received
+aista: exit task=3 code=0
+AISTA_DONE exited=2 faulted=2 status=0
+```
+
+这证明上述原型的启动、Sv39 隔离、权限拒绝、IPC 阻塞/唤醒、故障隔离与关机路径在该配置下运行成功；它不是并发压力、内存耗尽、形式化互操作或多核正确性的证明。仓库根目录的 `src/` 与 `docs/DESIGN.md` 保留原有的宿主端点状态机库和文档，与 `kernel/` 的裸机实现是两个可分别验证的组件。
