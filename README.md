@@ -1,5 +1,6 @@
 # aistaCore
 
+阶段性验收审计见 [RELEASE_AUDIT.md](docs/RELEASE_AUDIT.md)：机制纵向切片已实跑，完整 v1.0 的门槛与当前缺口分别列出，不将 RC 表述为最终签收。
 aistaCore 是一个可在 QEMU RISC-V 64 `virt` 上启动的独立、`no_std` Rust 微内核。本仓库当前处于 **v1.0 路线实施中，尚未达到完整 v1.0 验收**；G0 已完成，G1–G6 有已合入并实跑的增量，G7 发布门尚未通过。已实现和已验证的范围严格以下文、[实施日志](docs/IMPLEMENTATION_LOG.md) 与最新复核为准；[需求追踪表](docs/REQUIREMENTS.md) 已按 2026-12-19 的中期审计更新，逐项保留尚未达到最终验收的缺口。
 
 内核只保留机制：Sv39 独立地址空间、物理帧与引用计数、SMP 启动/抢占与同步 TLB shootdown、可撤销能力、同步端点、一次性 Reply、原子能力随消息、通知与 PLIC 中断委托、受权限检查的设备 MMIO 能力与先认领后完成（complete）的真实 PLIC 用户中断通知。程序装载、启动策略和测试逻辑都在 U-mode 的 `init` 中实现；内核不解析 ELF，也不包含文件系统、网络协议或设备业务驱动。当前 U-mode UART 测试驱动验证受保护 MMIO、真实发送、PLIC 中断驱动和阻塞驱动死亡/解绑/重启，尚未实现设备 DMA、完整服务化或服务重启策略。

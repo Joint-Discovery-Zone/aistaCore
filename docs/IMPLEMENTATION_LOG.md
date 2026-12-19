@@ -364,3 +364,8 @@
 - 从本地已提交仓库重新克隆到 `/tmp/aista-clean-r29`，HEAD `0b987da`，不复制工作树或产物；逐项执行 `kernel/test-fault.sh`、`kernel/test-uart-rx.sh`、`kernel/test-migrate.sh`、`scripts/bench-ipc.sh`，退出码全为 0。
 - 实测：故障注入 `FAULT_SUITE_OK harts=[1 2 4]`；真实串口 RX `UART_RX_SUITE_OK harts=[1 2 4]`（三配置 payload=`uart-rx:ping\n`，delegated_irq=10）；协作式迁移 `MIGRATE_SUITE_OK harts=[4]`；IPC 基准 `BENCH_IPC_OK harts=[1 2 4] runs=3`（一次干净克隆实跑的基线；不是性能改进）。原始 stdout gz 与摘要已提交到 `docs/evidence/g7/clean-clone-{fault,uart,migrate,ipc}-0b987da.log.gz` / `clean-clone-independent-suites-0b987da.md`。
 - 这些套件不在 `regression.sh all` 内，本次是中途验证补齐，不将 G1/G6/G7 标为通过；仍缺 E3、全路径失败/随机并发与有数据支撑且合入的优化。
+
+## 2026-12-19 — 阶段性验收审计报告（不签收）
+
+- 新增 `docs/RELEASE_AUDIT.md`：以 `b506e8a` 为基线，汇总架构与交付边界、已实现机制、干净克隆实跑证据、G1/G3/G5/G6/G7 尚未满足的硬缺口与复现入口；结论明确“机制纵向切片通过、完整 v1.0 未签收”。没有把文档提交当作新测试运行。
+- 核对本地 git 状态干净、共 40 个本地提交、主线内核/U-mode 共约 7893 行；未推送远端，未改 KokoraCore。
