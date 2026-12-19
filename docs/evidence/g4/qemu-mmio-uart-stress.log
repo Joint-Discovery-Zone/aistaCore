@@ -1,0 +1,25 @@
+=== G1 SMP stress 1/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 2/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 3/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 4/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 5/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 6/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 7/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+=== G1 SMP stress 8/8 (-smp 4) ===
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[4]
+AISTA_STRESS_OK runs=8 harts=4

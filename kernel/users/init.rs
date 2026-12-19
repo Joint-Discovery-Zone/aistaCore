@@ -34,6 +34,7 @@ static SHARED_FRAME_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/sha
 static TLB_TOUCHER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/tlb_toucher.bin"));
 static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/frame_sharer.bin"));
 static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
+static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -107,6 +108,11 @@ fn delete_cap(handle: usize, what: &str) {
 /// This entire policy lives in U-mode; the kernel never sees an image format.
 fn load_task(image: &[u8], arg: usize) -> (usize, usize) {
     let as_h = as_create();
+    let tcb = load_into(as_h, image, arg);
+    (as_h, tcb)
+}
+
+fn load_into(as_h: usize, image: &[u8], arg: usize) -> usize {
     let mut offset = 0usize;
     let mut va = CODE_BASE;
     while offset < image.len() {
@@ -146,11 +152,10 @@ fn load_task(image: &[u8], arg: usize) -> (usize, usize) {
         );
         delete_cap(frame, "delete stack frame cap");
     }
-    let tcb = must(
+    must(
         syscall5(SYS_TASK_CREATE, AUTH, as_h, CODE_BASE, STACK_TOP, arg),
         "task create",
-    );
-    (as_h, tcb)
+    )
 }
 
 fn start_task(tcb: usize, what: &str) {
@@ -1036,6 +1041,60 @@ fn test_frame_donation_and_reuse() {
     done("user frame donation rejects alias and live-PTE pins, transfers sole ownership and feeds reusable bank");
 }
 
+fn test_mmio_capability_and_user_uart() {
+    expect_eq(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0001, 1, 0),
+        ERR_INVAL,
+        "reject unaligned MMIO base",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x8000_0000, 1, 0),
+        ERR_INVAL,
+        "reject RAM as MMIO",
+    );
+    let mmio = must(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0000, 1, 0),
+        "create UART MMIO capability",
+    );
+    let ro = must(
+        syscall(SYS_DERIVE, mmio, PROT_READ, 0, 0),
+        "derive read-only UART capability",
+    );
+    let ro_as = as_create();
+    expect_eq(
+        syscall(SYS_MMIO_MAP, ro_as, ro, 0x3000_0000, PROT_READ | PROT_WRITE),
+        ERR_PERM,
+        "read-only MMIO cap cannot map writable",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_MAP, ro_as, ro, 0x3000_0000, PROT_READ),
+        0,
+        "map read-only UART page",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_MAP, ro_as, mmio, 0x3000_0000, PROT_READ),
+        ERR_INVAL,
+        "reject occupied UART virtual page",
+    );
+    delete_cap(ro, "delete read-only MMIO cap");
+    delete_cap(ro_as, "delete read-only MMIO address space");
+
+    let as_h = as_create();
+    expect_eq(
+        syscall(SYS_MMIO_MAP, as_h, mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map UART into driver address space",
+    );
+    let tcb = load_into(as_h, UART_DRIVER_IMG, 0);
+    start_task(tcb, "start U-mode UART driver");
+    if wait_status(tcb) != 0 {
+        fail("U-mode UART driver faulted or was killed");
+    }
+    cleanup_task(tcb, as_h);
+    delete_cap(mmio, "delete UART MMIO cap");
+    done("protected MMIO rights, collision rollback and real U-mode UART transmit");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1182,6 +1241,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_task_wait_cycle_rejected();
     test_frame_donation_and_reuse();
     test_invalid_syscall_matrix();
+    test_mmio_capability_and_user_uart();
 
     log("init: all checks passed\n");
     exit(0)

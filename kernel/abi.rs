@@ -27,13 +27,15 @@ pub const RIGHT_ALLOC_FRAME: usize = 1 << 14;
 pub const RIGHT_ALLOC_IPC: usize = 1 << 15;
 pub const RIGHT_ALLOC_IRQ: usize = 1 << 16;
 pub const RIGHT_DONATE: usize = 1 << 17;
+pub const RIGHT_ALLOC_MMIO: usize = 1 << 18;
 
 /// All administrative rights carried by the bootstrap authority capability.
 pub const RIGHT_AUTH_ALL: usize = RIGHT_ALLOC_AS
     | RIGHT_ALLOC_TASK
     | RIGHT_ALLOC_FRAME
     | RIGHT_ALLOC_IPC
-    | RIGHT_ALLOC_IRQ;
+    | RIGHT_ALLOC_IRQ
+    | RIGHT_ALLOC_MMIO;
 
 /// Page protection bits use the same numerical values as Frame rights.
 pub const PROT_READ: usize = RIGHT_READ;
@@ -89,6 +91,10 @@ pub const SYS_REPLY: usize = 33;
 pub const SYS_CAP_SEND: usize = 34;
 pub const SYS_RECV_CAPS: usize = 35;
 pub const SYS_FRAME_DONATE: usize = 36;
+/// Create a device-MMIO capability: a0 authority, a1 physical page base, a2 pages.
+pub const SYS_MMIO_CREATE: usize = 37;
+/// Map a device-MMIO capability into an address space: a0 AS, a1 MMIO, a2 VA, a3 prot.
+pub const SYS_MMIO_MAP: usize = 38;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

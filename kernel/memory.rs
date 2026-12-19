@@ -19,11 +19,15 @@ pub const PTE_X: u64 = 1 << 3;
 pub const PTE_U: u64 = 1 << 4;
 const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
+/// Software bit marking a leaf that maps device memory, not an arena frame.
+pub const PTE_IO: u64 = 1 << 8;
 /// Sv39 level-2 leaf: identity-map 1 GiB of RAM to S-mode only.
 pub const RAM_IDENTITY_PTE: u64 = (((RAM_BASE >> 12) as u64) << 10) | 0xcf;
 /// Sv39 level-2 leaf: S-only identity window for low MMIO (PLIC, UART).
 /// U-mode cannot access this window because the U bit is clear.
 pub const LOW_MMIO_IDENTITY_PTE: u64 = 0xc7;
+const PLIC_IDENTITY_PTE: u64 = (((0x0c00_0000usize >> 12) as u64) << 10) | 0xc7;
+const PLIC_CONTEXT_PTE: u64 = (((0x0c20_0000usize >> 12) as u64) << 10) | 0xc7;
 pub const PTE_RXU: u64 = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A | PTE_D;
 pub const PTE_RWU: u64 = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
 
@@ -187,7 +191,18 @@ fn is_leaf(pte: u64) -> bool {
 pub fn create_user_root() -> Option<usize> {
     let ppn = alloc_raw_page()?;
     let root = page_addr(ppn);
-    write_pte(root, 0, LOW_MMIO_IDENTITY_PTE);
+    // Keep only the PLIC pages the kernel itself touches as S-only identity
+    // mappings. The previous 1 GiB leaf made the entire low MMIO window
+    // unmappable for user drivers. Two 2 MiB leaves cover PLIC priority,
+    // enable, and all four S-mode contexts without exposing them to U-mode.
+    let Some(l1_ppn) = alloc_raw_page() else {
+        raw_free(ppn);
+        return None;
+    };
+    let l1 = page_addr(l1_ppn);
+    write_pte(l1, 96, PLIC_IDENTITY_PTE);
+    write_pte(l1, 97, PLIC_CONTEXT_PTE);
+    write_pte(root, 0, (((l1 >> 12) as u64) << 10) | PTE_V);
     write_pte(root, 2, RAM_IDENTITY_PTE);
     Some(root)
 }
@@ -231,7 +246,7 @@ pub fn prot_from_leaf(pte: u64) -> usize {
 
 /// Map one user 4 KiB page. Fails without leaving a half-built mapping if the
 /// address is invalid/occupied or a page-table page cannot be allocated.
-pub fn map_user(root: usize, va: usize, pa: usize, flags: u64) -> Result<(), isize> {
+fn map_user_inner(root: usize, va: usize, pa: usize, flags: u64, io: bool) -> Result<(), isize> {
     if va & (PAGE_SIZE - 1) != 0 || pa & (PAGE_SIZE - 1) != 0 || va >> 38 != 0 {
         return Err(ERR_INVAL);
     }
@@ -273,8 +288,17 @@ pub fn map_user(root: usize, va: usize, pa: usize, flags: u64) -> Result<(), isi
         }
         return Err(ERR_INVAL);
     }
-    write_pte(table, vpn0, (((pa >> 12) as u64) << 10) | flags);
+    let tag = if io { PTE_IO } else { 0 };
+    write_pte(table, vpn0, (((pa >> 12) as u64) << 10) | flags | tag);
     Ok(())
+}
+
+pub fn map_user(root: usize, va: usize, pa: usize, flags: u64) -> Result<(), isize> {
+    map_user_inner(root, va, pa, flags, false)
+}
+
+pub fn map_user_io(root: usize, va: usize, pa: usize, flags: u64) -> Result<(), isize> {
+    map_user_inner(root, va, pa, flags, true)
 }
 
 fn find_leaf(root: usize, va: usize) -> Option<(usize, usize, u64)> {
@@ -364,6 +388,9 @@ pub fn destroy_address_space(root: usize) {
                     continue;
                 }
                 let pa = pte_pa(leaf);
+                if leaf & PTE_IO != 0 {
+                    continue; // device mapping: no arena frame or page ownership
+                }
                 let ppn = page_index(pa);
                 unsafe {
                     if ppn >= ARENA_PAGES || !PAGE_USED[ppn] {

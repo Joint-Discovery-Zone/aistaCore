@@ -27,6 +27,8 @@ pub const KIND_AS: u8 = 4;
 pub const KIND_TASK: u8 = 5;
 pub const KIND_FRAME: u8 = 6;
 pub const KIND_REPLY: u8 = 7;
+pub const KIND_MMIO: u8 = 8;
+pub const MAX_MMIO: usize = 16;
 
 pub const AUTHORITY_GEN: u16 = 1;
 
@@ -234,6 +236,22 @@ pub const EMPTY_REPLY: Reply = Reply {
     caller_ptr: 0,
 };
 
+#[derive(Clone, Copy)]
+pub struct Mmio {
+    pub used: bool,
+    pub gen: u16,
+    pub refs: u16,
+    pub base: usize,
+    pub pages: usize,
+}
+pub const EMPTY_MMIO: Mmio = Mmio {
+    used: false,
+    gen: 0,
+    refs: 0,
+    base: 0,
+    pages: 0,
+};
+
 pub static mut TASKS: [Task; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
 pub static mut ENDPOINTS: [Endpoint; MAX_ENDPOINTS] = [EMPTY_ENDPOINT; MAX_ENDPOINTS];
 pub static mut NOTIFICATIONS: [Notification; MAX_NOTIFICATIONS] =
@@ -241,6 +259,7 @@ pub static mut NOTIFICATIONS: [Notification; MAX_NOTIFICATIONS] =
 pub static mut ADDRESS_SPACES: [AddressSpace; MAX_AS] = [EMPTY_AS; MAX_AS];
 pub const MAX_REPLIES: usize = 32;
 pub static mut REPLIES: [Reply; MAX_REPLIES] = [EMPTY_REPLY; MAX_REPLIES];
+pub static mut MMIOS: [Mmio; MAX_MMIO] = [EMPTY_MMIO; MAX_MMIO];
 pub static mut CAP_STAMPS: [[u32; MAX_CAPS]; MAX_TASKS] = [[0; MAX_CAPS]; MAX_TASKS];
 
 pub static mut STATS_EXITED: usize = 0;
@@ -309,6 +328,9 @@ pub unsafe fn as_ptr(idx: usize) -> *mut AddressSpace {
 }
 pub unsafe fn reply_ptr(idx: usize) -> *mut Reply {
     (addr_of_mut!(REPLIES) as *mut Reply).add(idx)
+}
+pub unsafe fn mmio_ptr(idx: usize) -> *mut Mmio {
+    (addr_of_mut!(MMIOS) as *mut Mmio).add(idx)
 }
 
 /// Root page table of a live task's private address space.
@@ -417,6 +439,12 @@ pub unsafe fn obj_ref_inc(kind: u8, idx: usize) {
             }
             (*reply_ptr(idx)).refs = (*reply_ptr(idx)).refs.checked_add(1).expect("reply refs");
         }
+        KIND_MMIO => {
+            if idx >= MAX_MMIO || !(*mmio_ptr(idx)).used {
+                panic!("mmio ref_inc on free object");
+            }
+            (*mmio_ptr(idx)).refs = (*mmio_ptr(idx)).refs.checked_add(1).expect("mmio refs");
+        }
         _ => panic!("obj_ref_inc: bad kind"),
     }
 }
@@ -518,6 +546,16 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 reply_finalize(idx);
             }
         }
+        KIND_MMIO => {
+            let m = &mut *mmio_ptr(idx);
+            if !m.used || m.refs == 0 {
+                panic!("mmio ref_dec underflow");
+            }
+            m.refs -= 1;
+            if m.refs == 0 {
+                *m = EMPTY_MMIO;
+            }
+        }
         _ => panic!("obj_ref_dec: bad kind"),
     }
 }
@@ -554,6 +592,10 @@ fn object_alive(cap: &Cap) -> bool {
                 let i = cap.idx as usize;
                 i < MAX_REPLIES && (*reply_ptr(i)).used && (*reply_ptr(i)).gen == cap.gen
             }
+            KIND_MMIO => {
+                let i = cap.idx as usize;
+                i < MAX_MMIO && (*mmio_ptr(i)).used && (*mmio_ptr(i)).gen == cap.gen
+            }
             _ => false,
         }
     }
@@ -588,6 +630,7 @@ fn allowed_rights(kind: u8) -> Option<u32> {
         KIND_AS => (RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT) as u32,
         KIND_TASK => (RIGHT_TCTL | RIGHT_GRANT) as u32,
         KIND_FRAME => (PROT_READ | PROT_WRITE | PROT_EXEC | RIGHT_DONATE) as u32,
+        KIND_MMIO => (PROT_READ | PROT_WRITE) as u32,
         // Reply capabilities are non-derivable and non-grantable.
         KIND_REPLY => 0,
         _ => return None,
@@ -2259,6 +2302,108 @@ unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
     0
 }
 
+/// Derive a device-MMIO capability from bootstrap authority. The allocatable
+/// window is deliberately restricted to low device MMIO, disjoint from RAM
+/// and from the PLIC pages retained for kernel use.
+unsafe fn sys_mmio_create(cur: usize, auth_handle: usize, base: usize, pages: usize) -> isize {
+    if let Err(e) = lookup_rights(cur, auth_handle, KIND_AUTHORITY, RIGHT_ALLOC_MMIO as u32) {
+        return e;
+    }
+    const MMIO_LOW: usize = 0x1000_0000;
+    const MMIO_HIGH: usize = 0x4000_0000;
+    if base & (PAGE_SIZE - 1) != 0 || pages == 0 || pages > 8 {
+        return ERR_INVAL;
+    }
+    let Some(end) = base.checked_add(pages * PAGE_SIZE) else {
+        return ERR_INVAL;
+    };
+    if base < MMIO_LOW || end > MMIO_HIGH {
+        return ERR_INVAL;
+    }
+    let mut free = None;
+    for i in 0..MAX_MMIO {
+        if !(*mmio_ptr(i)).used {
+            free = Some(i);
+            break;
+        }
+    }
+    let Some(slot) = free else { return ERR_NOMEM };
+    let m = &mut *mmio_ptr(slot);
+    *m = EMPTY_MMIO;
+    m.used = true;
+    m.gen = next_gen16(m.gen);
+    m.refs = 1;
+    m.base = base;
+    m.pages = pages;
+    let cap = cap_alloc_locked(
+        cur,
+        KIND_MMIO,
+        slot,
+        m.gen,
+        (PROT_READ | PROT_WRITE) as u32,
+        NO_PARENT,
+        false,
+    );
+    if cap < 0 {
+        obj_ref_dec(KIND_MMIO, slot);
+    }
+    cap
+}
+
+unsafe fn sys_mmio_map(
+    cur: usize,
+    hart: usize,
+    as_handle: usize,
+    mmio_handle: usize,
+    va: usize,
+    prot: usize,
+) -> isize {
+    let as_cap = match lookup_rights(cur, as_handle, KIND_AS, RIGHT_MAP as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let io_cap = match lookup_rights(cur, mmio_handle, KIND_MMIO, 0) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(flags) = user_pte_flags(prot) else { return ERR_INVAL };
+    if (prot as u32) & !io_cap.rights != 0 {
+        return ERR_PERM;
+    }
+    if va & (PAGE_SIZE - 1) != 0 || va >> 38 != 0 {
+        return ERR_INVAL;
+    }
+    let m = &*mmio_ptr(io_cap.idx as usize);
+    let bytes = m.pages * PAGE_SIZE;
+    if m.base < 0x1000_0000 || m.base.checked_add(bytes).map_or(true, |end| end > 0x4000_0000) {
+        return ERR_INVAL;
+    }
+    if va.checked_add(bytes).map_or(true, |end| end > (1usize << 38)) {
+        return ERR_INVAL;
+    }
+    let root = (*as_ptr(as_cap.idx as usize)).root;
+    let mut mapped = 0usize;
+    while mapped < m.pages {
+        let offset = mapped * PAGE_SIZE;
+        match map_user_io(root, va + offset, m.base + offset, flags) {
+            Ok(()) => mapped += 1,
+            Err(e) => {
+                // Roll back the prefix. No device object is refcounted by a
+                // PTE, so the IPI only retires translations before returning.
+                for done in 0..mapped {
+                    unmap_user(root, va + done * PAGE_SIZE);
+                }
+                if mapped != 0 {
+                    crate::tlb_shootdown_locked(hart);
+                }
+                return e;
+            }
+        }
+    }
+    crate::tlb_shootdown_locked(hart);
+    0
+}
+
 /// Dispatch a syscall. Called with KERNEL_LOCK held; `cur` is Running on `hart`.
 pub unsafe fn sys_dispatch(
     cur: usize,
@@ -2312,6 +2457,8 @@ pub unsafe fn sys_dispatch(
         SYS_REPLY => sys_reply(cur, a0, a1),
         SYS_CAP_SEND => sys_send_caps(cur, a0, a1, a2, a3),
         SYS_RECV_CAPS => sys_recv_caps(cur, a0, a1, a2, a3),
+        SYS_MMIO_CREATE => sys_mmio_create(cur, a0, a1, a2),
+        SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
         _ => ERR_NOSYS,
     }
 }

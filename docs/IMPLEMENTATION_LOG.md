@@ -249,3 +249,10 @@
 - stress：8/8 轮独立 `-smp 4` 通过，`AISTA_STRESS_OK runs=8 harts=4`。
 - bench：QEMU `-smp 1` 主机墙钟（含构建后至 SBI 关机、含当前扩展的用户测试）7 次样本 `615 596 615 610 631 619 615` ms，min=596 median=615 mean=614 max=631；脚本刷新了 `docs/evidence/perf/boot-baseline.md`。旧基线 473–539 ms 是较短测试集/旧提交的测量，不能直接当作纯内核性能回归；G6 仍需固定工作负载的隔离性能工程。
 - 全量输出保存在 `docs/evidence/g1/qemu-regression-all.log`。该证据仍只覆盖当前已实现的机制/回归，不代表缺失的 G3 完整内存对象、G4 真实 U-mode 驱动、G5 服务/SDK、G6 优化与 G7 最终验收已完成。
+
+## 2026-12-19 — G4 第一步：受保护 MMIO 能力与真实 U-mode UART 驱动
+
+- 用户页表原先用 1 GiB S-only leaf 覆盖低端 MMIO，用户驱动无法获得任何设备页。现拆为绑定在用户 root 的 PLIC identity 页表项（priority/enable 0x0c000000，四个 S-mode context 0x0c200000），保留内核中断访问；RAM 仍为内核专属。`SYS_MMIO_CREATE` 以 `RIGHT_ALLOC_MMIO` 从 AUTH 派生带有物理基址/页数的 `KIND_MMIO` 对象（16 槽、世代与引用计数、失败回滚），只接受对齐且完全落在 0x10000000–0x40000000 的设备窗口。`SYS_MMIO_MAP` 独立检查 AS 的 `RIGHT_MAP` 与 MMIO 授权，禁止只读能力请求只写/读写；多页冲突时撤销已安装前缀并同步 shootdown。设备 PTE 用软件位标记，不进入帧引用计数或物理页回收；`unmap`/销毁地址空间不会把 MMIO 当 RAM 释放。
+- 新增 `kernel/users/uart_driver.rs`：真正运行在 U-mode 的 16550 轮询发送驱动，映射页 VA 0x30000000，经 volatile LSR/THR 输出 `aista: user-mmio-uart-ok` 后以 0 退出。这里的设备页由能力授权映射，驱动不直接接触裸物理地址或内核对象。
+- U-mode `init` 验收覆盖非对齐/RAM 基址拒绝、只读派生能力写映射拒绝、只读映射成功、已占虚拟页拒绝且不破坏原映射，再把读写权限映射进驱动 AS、装载启动并回收任务。真实串口 marker 由 QEMU 输出确认；smoke -smp 1/2/4 全过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 `exited=620 faulted=4 killed=4 bad=4`。证据 `docs/evidence/g4/qemu-mmio-uart-smoke.log`。另对含该新增用户驱动的同一构建复跑 8 轮四核压力，全部通过：`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g4/qemu-mmio-uart-stress.log`。
+- 本增量**不表示 G4 完成**：尚无 PLIC 到 U-mode 的中断路径/通知 ACK 交付、无完整驱动生命周期/死亡撤销映射与重启、无块/网络设备 DMA；G1 剩余审计与注入、G3 完整内存对象与零拷贝数据面、G5–G7 亦未完成。下一步应将设备 MMIO 映射与驱动服务/死机恢复联调，并补齐失败注入验证。
