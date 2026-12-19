@@ -1,0 +1,54 @@
+# aistaCore 最小用户态 SDK 与服务示例
+
+当前 SDK 是 `kernel/users/aista_sdk.rs`：一个由用户镜像 `#[path = "aista_sdk.rs"] mod sdk;` 引入的 `no_std` 模块，不是单独的稳定 crate ABI，也不提供 `alloc`/`std`。它不改变内核 ABI v2，所有能力检查、页表操作、IPC、一次性 Reply 和通知仍由内核执行。
+
+## 已提供的高层接口
+
+- `Cap`：线性所有权；`derive` 降权，`close` 删除。不能用整数句柄冒充新能力。
+- `create_endpoint` / `create_notification`：用 bootstrap authority 创建对象。
+- `Sender::send`、`Receiver::receive_cap`：FIFO 消息与一次能力附加传输。
+- `Client::call` / `Server::receive` / `Reply::send`：同步调用、一次性回复；服务端必须把每次调用当作一个独立事务。
+- `Notification::signal` / `wait`：掩码通知等待。
+- `sdk::kv::KvClient` / `sdk::kv::KvStore`：最小资源服务及其类型化客户端。`put/get/delete/ping/shutdown` 是普通开发者使用的接口；请求编号不泄露到应用层。
+
+## 运行现有示例
+
+在仓库根目录执行：
+
+```bash
+source scripts/aista-env.sh
+bash scripts/regression.sh smoke
+```
+
+其中 `kernel/users/kv_service.rs` 是资源服务，`kernel/users/kv_client.rs` 是普通客户端。`init` 只负责策略：分配/装载镜像、派生发送/接收能力、把能力授给各任务，然后启动。客户端进程不手写任何 `ecall` 或原始消息寄存器；它只调用 `KvClient` 的 `ping/put/get/delete/shutdown`。
+
+可观察输出包括：
+
+```text
+aista: kv-sdk-client-ok
+kv_client: in-flight result=no-entry
+aista: kv-sdk-client-recovered
+init: U-mode KV service, typed SDK client, in-flight death and capability recovery passed
+```
+
+## 服务死亡与恢复
+
+1. 旧服务从端点移走一个调用后通过通知告知 `init`，随后故意阻塞且不回复。
+2. `init` 杀死旧服务；内核移除其 Reply 能力并唤醒调用者，调用返回 `Error::NoEntry`，而不是被误报为键不存在。
+3. 客户端消费并关闭旧服务句柄，丢弃旧对象引用。键值状态只属于旧实例。
+4. `init` 在旧实例消失后创建新端点和新服务；通过客户端此前收到的控制端点，把新实例的只发送能力作为消息附件交给客户端。
+5. 同一客户端进程校验新实例为空、继续读写、正常请求关闭，最后以 0 退出。
+
+`SYS_CAP_SEND` 只能移动叶子能力，因此控制端点和新端点发送能力都必须从父能力降权派生。恢复协议的能力更换发生在用户态；内核不保存服务名、实例表或重启策略。
+
+## 编写一个新服务的最小步骤
+
+1. 在新文件中引入 `aista_sdk.rs`，导出 `service_main(arg)`；从约定的能力槽包装 `Receiver` 和 `Server`。
+2. 用 `Server::receive()` 取得 `(Message, Reply)`，解析请求，检查长度/协议版本/域范围，再调用 `Reply::send()`。不要先回复再等待其他服务；跨服务组合应由上层状态机或独立任务编排。
+3. 普通客户端只接收 `Sender` 能力并构造 `Client`；把请求编码和重试放在自己的服务模块，不把裸句柄暴露给调用者。
+4. 在 `kernel/build-standalone.sh` 的镜像列表加入程序；在 `kernel/users/init.rs` 中通过 `load_task`/`load_into`、`CAP_GRANT` 和 `TASK_START` 装载并授权。不要将 ELF 解析或业务逻辑移到内核。
+5. 在 `kernel/test-qemu.sh` 加自动断言与预期退出计数。加载镜像必须是可执行的用户 ELF 原始映像，并导出 `service_main` 入口。
+
+## 明确边界
+
+KV 存储是固定 8 项、单服务串行的内存策略示例，不含持久化、并发锁或大消息零拷贝。SDK 尚无文档生成、SemVer/稳定 ABI 保证、独立 crate、跨进程 `Box`/集合运行时。它是 G5 的可运行最小增量，不表示 G5 的驱动服务、服务发现、端到端共享资源和完整发布文档已经完成。

@@ -36,6 +36,8 @@ static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fra
 static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
 static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
 static UART_IRQ_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_irq_driver.bin"));
+static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_service.bin"));
+static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1169,6 +1171,124 @@ fn test_interrupt_driven_user_uart() {
     done("PLIC UART interrupt drives user output, blocked-driver death unbinds, restart reuses source");
 }
 
+fn test_sdk_kv_service_and_recovery() {
+    log("init: sdk service chain\n");
+    // Normal path: a real U-mode resource service and a separate ordinary
+    // client communicate only through typed SDK RPC and transferred handles.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "kv endpoint");
+    let (svc_as, svc) = load_task(KV_SERVICE_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, svc, 0, ep, RIGHT_RECV),
+        0,
+        "grant kv service receive",
+    );
+    let client_send = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive kv client");
+    let (client_as, client) = load_task(KV_CLIENT_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, client, 0, client_send, RIGHT_SEND),
+        0,
+        "grant kv client send",
+    );
+    start_task(svc, "kv service start");
+    start_task(client, "kv client start");
+    if wait_status(client) != 0 { fail("kv SDK client normal workflow"); }
+    if wait_status(svc) != 0 { fail("kv service normal shutdown"); }
+    cleanup_task(client, client_as);
+    cleanup_task(svc, svc_as);
+    delete_cap(client_send, "delete derived kv client send");
+    delete_cap(ep, "delete normal kv endpoint");
+
+    // Failure/recovery path: old server removes an in-flight call then stalls
+    // without replying. Killing it must fail that call deterministically.
+    let old_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "old kv endpoint");
+    let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "kv recovery notify");
+    let (old_as, old_svc) = load_task(KV_SERVICE_IMG, 1);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, old_svc, 0, old_ep, RIGHT_RECV),
+        0,
+        "grant old svc receive",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, old_svc, 1, note, RIGHT_NOTIFY | RIGHT_WAIT),
+        1,
+        "grant old svc control notify",
+    );
+    let control_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "recovery control endpoint");
+    let control_recv = must(
+        syscall(SYS_DERIVE, control_ep, RIGHT_RECV, 0, 0),
+        "derive recovery control receive",
+    );
+    let (rec_as, rec_client) = load_task(KV_CLIENT_IMG, 1);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, rec_client, 0, old_ep, RIGHT_SEND),
+        0,
+        "grant recovery client old service",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, rec_client, 1, control_recv, RIGHT_RECV),
+        1,
+        "grant recovery control receive",
+    );
+    start_task(old_svc, "old kv service start");
+    start_task(rec_client, "recovering kv client start");
+    let mut word = 0u64;
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT, note, &mut word as *mut u64 as usize, 1, 0),
+        0,
+        "wait for old service to accept call",
+    );
+    if word & 1 == 0 { fail("old kv service acceptance signal"); }
+    expect_eq(syscall(SYS_TASK_KILL, old_svc, 0, 0, 0), 0, "kill old kv service");
+    if wait_status(old_svc) != status_killed() { fail("old kv service killed status"); }
+    cleanup_task(old_svc, old_as);
+
+    // Only after the old instance is gone is a replacement endpoint created.
+    // Its capability is delivered to the existing client through its control
+    // endpoint; no register-level request marshalling occurs in the client.
+    let new_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "new kv endpoint");
+    let (new_as, new_svc) = load_task(KV_SERVICE_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, new_svc, 0, new_ep, RIGHT_RECV),
+        0,
+        "grant replacement svc receive",
+    );
+    start_task(new_svc, "replacement kv service start");
+    // CAP_SEND moves only a leaf capability. Derive a least-privilege send
+    // handle from the original endpoint, and another for the control channel;
+    // the originals stay with init because they now have child capabilities.
+    let new_send = must(
+        syscall(SYS_DERIVE, new_ep, RIGHT_SEND, 0, 0),
+        "derive replacement endpoint send handle",
+    );
+    let control_send = must(
+        syscall(SYS_DERIVE, control_ep, RIGHT_SEND, 0, 0),
+        "derive control channel send handle",
+    );
+    let envelope = [0x4b56_5245_434f_5632u64, 1, 0, 0];
+    let moved = [new_send as u16];
+    expect_eq(
+        syscall(
+            SYS_CAP_SEND,
+            control_send,
+            envelope.as_ptr() as usize,
+            moved.as_ptr() as usize,
+            1,
+        ),
+        0,
+        "deliver replacement endpoint capability",
+    );
+    if wait_status(rec_client) != 0 { fail("existing client did not recover on replacement"); }
+    if wait_status(new_svc) != 0 { fail("replacement kv service shutdown"); }
+    cleanup_task(rec_client, rec_as);
+    cleanup_task(new_svc, new_as);
+    delete_cap(control_recv, "delete recovery control receive");
+    delete_cap(control_ep, "delete recovery control endpoint");
+    delete_cap(new_ep, "delete replacement kv endpoint");
+    delete_cap(old_ep, "delete old kv endpoint");
+    delete_cap(note, "delete recovery notify");
+    done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1317,6 +1437,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_invalid_syscall_matrix();
     test_mmio_capability_and_user_uart();
     test_interrupt_driven_user_uart();
+    test_sdk_kv_service_and_recovery();
 
     log("init: all checks passed\n");
     exit(0)

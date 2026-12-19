@@ -35,7 +35,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 
 基线 `-smp 4` 串口会包含故意负例计数 `exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2`：两个故障探针、两个被终止任务和退出码 42 的 child 是验收的一部分；脚本同时要求 `init: all checks passed` 与 `exit task=0 code=0`。
 
-G1、G2、G3 共享帧与 G4 MMIO 增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。当前串口结束计数为 `exited=622 faulted=4 killed=5 bad=4`，均为测试套件内的正常负例。
+G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。用户态新增 `aista_sdk.rs` 的无 `std` 能力/同步 RPC/通知封装，以及只通过高层接口访问的固定容量 KV 资源服务和普通客户端；服务带未完成调用被杀死时客户端得到确定 `NoEntry`，随后经控制端点接收新实例的发送能力并继续工作。当前串口结束计数为 `exited=626 faulted=4 killed=6 bad=4`，均为测试套件内的正常负例。
 
 ## 仓库结构与真相来源
 

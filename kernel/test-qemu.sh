@@ -70,10 +70,14 @@ for harts in $smp_list; do
     "aista: user-irq-uart-ok" \
     "aista: user-irq-uart-restarted" \
     "init: PLIC UART interrupt drives user output, blocked-driver death unbinds, restart reuses source passed" \
+    "aista: kv-sdk-client-ok" \
+    "kv_client: in-flight result=no-entry" \
+    "aista: kv-sdk-client-recovered" \
+    "init: U-mode KV service, typed SDK client, in-flight death and capability recovery passed" \
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "AISTA_DONE exited=622 faulted=4 killed=5 bad=4 harts_used="
+    "AISTA_DONE exited=626 faulted=4 killed=6 bad=4 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -90,7 +94,7 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=622 faulted=4 killed=5 bad=4 harts_used="
+  prefix="AISTA_DONE exited=626 faulted=4 killed=6 bad=4 harts_used="
   case "$done_line" in
     "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;

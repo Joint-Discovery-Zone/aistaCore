@@ -1,0 +1,487 @@
+//! Minimal no_std SDK for ordinary aistaCore user programs.
+//!
+//! Applications use capabilities, typed RPC and notifications here instead of
+//! constructing syscall numbers or register arguments. The included `kv`
+//! module is a worked service/client protocol built only on this SDK.
+
+use aista_abi::*;
+use core::cell::Cell;
+
+core::arch::global_asm!(
+    r#"
+.section .text.init, "ax"
+.balign 4
+.globl _start
+_start:
+    call service_main
+1:
+    j 1b
+"#
+);
+
+fn raw(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a7") n,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+fn raw5(n: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a4") a4,
+            in("a7") n,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Permission,
+    NoEntry,
+    BadHandle,
+    TryAgain,
+    NoMemory,
+    Fault,
+    Busy,
+    Invalid,
+    NotSupported,
+    Unknown(isize),
+}
+
+impl Error {
+    fn from_rc(rc: isize) -> Error {
+        match rc {
+            ERR_PERM => Error::Permission,
+            ERR_NOENT => Error::NoEntry,
+            ERR_BADF => Error::BadHandle,
+            ERR_AGAIN => Error::TryAgain,
+            ERR_NOMEM => Error::NoMemory,
+            ERR_FAULT => Error::Fault,
+            ERR_BUSY => Error::Busy,
+            ERR_INVAL => Error::Invalid,
+            ERR_NOSYS => Error::NotSupported,
+            other => Error::Unknown(other),
+        }
+    }
+}
+
+fn result(rc: isize) -> Result<()> {
+    if rc == 0 { Ok(()) } else { Err(Error::from_rc(rc)) }
+}
+
+pub fn log(text: &str) {
+    let _ = raw(SYS_LOG, text.as_ptr() as usize, text.len(), 0, 0);
+}
+
+pub fn log_dec(mut value: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 { break; }
+    }
+    let _ = raw(SYS_LOG, buf[i..].as_ptr() as usize, buf.len() - i, 0, 0);
+}
+
+pub fn exit(code: usize) -> ! {
+    let _ = raw(SYS_EXIT, code, 0, 0, 0);
+    loop { unsafe { core::arch::asm!("ebreak") }; }
+}
+
+/// An owned, linear capability handle. Closing or transferring consumes it.
+pub struct Cap {
+    raw: usize,
+}
+
+impl Cap {
+    pub const fn from_raw(raw: usize) -> Cap {
+        Cap { raw }
+    }
+
+    pub const fn raw(&self) -> usize {
+        self.raw
+    }
+
+    pub fn close(self) {
+        let _ = raw(SYS_CAP_DELETE, self.raw, 0, 0, 0);
+    }
+
+    pub fn derive(&self, rights: usize) -> Result<Cap> {
+        let rc = raw(SYS_DERIVE, self.raw, rights, 0, 0);
+        if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Cap::from_raw(rc as usize)) }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub words: [u64; 4],
+}
+
+impl Message {
+    pub const fn new(words: [u64; 4]) -> Message {
+        Message { words }
+    }
+
+    pub fn as_ptr(&self) -> usize {
+        self.words.as_ptr() as usize
+    }
+
+    fn as_mut_ptr(&mut self) -> usize {
+        self.words.as_mut_ptr() as usize
+    }
+}
+
+pub fn authority() -> Cap {
+    Cap::from_raw(0)
+}
+
+pub fn create_endpoint(auth: &Cap) -> Result<Cap> {
+    let rc = raw(SYS_ENDPOINT, auth.raw, 0, 0, 0);
+    if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Cap::from_raw(rc as usize)) }
+}
+
+pub fn create_notification(auth: &Cap) -> Result<Notification> {
+    let rc = raw(SYS_NOTIFY_CREATE, auth.raw, 0, 0, 0);
+    if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Notification::from_cap(Cap::from_raw(rc as usize))) }
+}
+
+/// A capability that can submit FIFO messages or synchronous calls.
+pub struct Sender {
+    cap: Cap,
+}
+
+impl Sender {
+    pub const fn from_cap(cap: Cap) -> Sender {
+        Sender { cap }
+    }
+
+    pub fn send(&self, message: &Message) -> Result<()> {
+        result(raw(SYS_SEND, self.cap.raw, message.as_ptr(), 0, 0))
+    }
+
+    pub fn close(self) {
+        self.cap.close()
+    }
+}
+
+/// A capability that receives calls and receives capability-bearing messages.
+pub struct Receiver {
+    cap: Cap,
+}
+
+impl Receiver {
+    pub const fn from_cap(cap: Cap) -> Receiver {
+        Receiver { cap }
+    }
+
+    /// Receive a FIFO message together with exactly one transferred capability.
+    /// Capability messages are nonblocking at the kernel boundary; retry with
+    /// `yield_now` when the sender has not arrived yet.
+    pub fn receive_cap(&self, message: &mut Message, slot: usize) -> Result<Cap> {
+        let wanted = [slot as u16];
+        let rc = raw(
+            SYS_RECV_CAPS,
+            self.cap.raw,
+            message.as_mut_ptr(),
+            wanted.as_ptr() as usize,
+            1,
+        );
+        if rc == 1 {
+            Ok(Cap::from_raw(slot))
+        } else if rc == 0 {
+            Err(Error::Invalid)
+        } else {
+            Err(Error::from_rc(rc))
+        }
+    }
+}
+
+pub fn yield_now() -> Result<()> {
+    result(raw(SYS_YIELD, 0, 0, 0, 0))
+}
+
+/// Client half of a synchronous one-shot RPC endpoint.
+pub struct Client {
+    sender: Sender,
+}
+
+impl Client {
+    pub const fn new(sender: Sender) -> Client {
+        Client { sender }
+    }
+
+    pub fn call(&self, request: &Message) -> Result<Message> {
+        let mut reply = Message::new([0; 4]);
+        let rc = raw(SYS_CALL, self.sender.cap.raw, request.as_ptr(), reply.as_mut_ptr(), 0);
+        result(rc).map(|_| reply)
+    }
+
+    pub fn close(self) {
+        self.sender.close()
+    }
+}
+
+/// One-shot reply capability received with a call. Sending consumes it.
+pub struct Reply {
+    cap: Cap,
+}
+
+impl Reply {
+    pub fn send(self, message: &Message) -> Result<()> {
+        result(raw(SYS_REPLY, self.cap.raw, message.as_ptr(), 0, 0))
+    }
+}
+
+/// Server half: block for a call and recover its private reply capability.
+pub struct Server {
+    receiver: Receiver,
+    reply_slot: usize,
+}
+
+impl Server {
+    pub const fn new(receiver: Receiver, reply_slot: usize) -> Server {
+        Server { receiver, reply_slot }
+    }
+
+    pub fn receive(&self) -> Result<(Message, Reply)> {
+        let mut request = Message::new([0; 4]);
+        let rc = raw(
+            SYS_RECV_REPLY,
+            self.receiver.cap.raw,
+            request.as_mut_ptr(),
+            self.reply_slot,
+            0,
+        );
+        if rc > 0 {
+            Ok((request, Reply { cap: Cap::from_raw(rc as usize) }))
+        } else if rc == 0 {
+            Err(Error::Invalid)
+        } else {
+            Err(Error::from_rc(rc))
+        }
+    }
+}
+
+pub struct Notification {
+    cap: Cap,
+}
+
+impl Notification {
+    pub const fn from_cap(cap: Cap) -> Notification {
+        Notification { cap }
+    }
+
+    pub fn signal(&self, bits: u64) -> Result<()> {
+        result(raw(SYS_NOTIFY_SIGNAL, self.cap.raw, bits as usize, 0, 0))
+    }
+
+    pub fn wait(&self, bits: u64) -> Result<u64> {
+        let mut word = 0u64;
+        let rc = raw(SYS_NOTIFY_WAIT, self.cap.raw, &mut word as *mut u64 as usize, bits as usize, 0);
+        result(rc).map(|_| word & bits)
+    }
+
+    pub fn close(self) {
+        self.cap.close()
+    }
+}
+
+pub mod kv {
+    //! Example resource service interface: a small fixed-capacity key/value
+    //! store accessed through typed RPC. All methods are ordinary SDK calls.
+    use super::*;
+
+    pub const MAGIC: u64 = 0x4b56_5344_4b31_0001;
+    pub const CAPACITY: usize = 8;
+    const OP_PUT: u8 = 1;
+    const OP_GET: u8 = 2;
+    const OP_DELETE: u8 = 3;
+    const OP_PING: u8 = 4;
+    const OP_SHUTDOWN: u8 = 5;
+    const ST_OK: u64 = 0;
+    const ST_NOT_FOUND: u64 = 2;
+    const ST_FULL: u64 = 3;
+    const ST_BAD: u64 = 4;
+
+    enum ReplyStatus {
+        Ok(u64),
+        NotFound,
+        Full,
+    }
+
+    #[derive(Copy, Clone)]
+    struct Entry {
+        key: u64,
+        value: u64,
+    }
+
+    /// Service-side store policy, independent from transport and SDK.
+    pub struct KvStore {
+        entries: [Entry; CAPACITY],
+        len: usize,
+    }
+
+    impl KvStore {
+        pub const fn new() -> KvStore {
+            KvStore { entries: [Entry { key: 0, value: 0 }; CAPACITY], len: 0 }
+        }
+
+        fn position(&self, key: u64) -> Option<usize> {
+            let mut i = 0;
+            while i < self.len {
+                if self.entries[i].key == key { return Some(i); }
+                i += 1;
+            }
+            None
+        }
+
+        fn response(code: u64, status: u64, value: u64) -> Message {
+            Message::new([MAGIC, code, status, value])
+        }
+
+        /// Apply one validated request. The boolean asks the transport loop to
+        /// stop only after its reply has been delivered.
+        pub fn handle(&mut self, request: &Message) -> (Message, bool) {
+            let words = request.words;
+            let code = words[1];
+            let op = (code & 0xff) as u8;
+            if words[0] != MAGIC || op == 0 || words[1] >> 8 == 0 {
+                return (Self::response(code, ST_BAD, 0), false);
+            }
+            let key = words[2];
+            match op {
+                OP_PUT => {
+                    if key == 0 {
+                        return (Self::response(code, ST_BAD, 0), false);
+                    }
+                    if let Some(i) = self.position(key) {
+                        self.entries[i].value = words[3];
+                        (Self::response(code, ST_OK, 0), false)
+                    } else if self.len == CAPACITY {
+                        (Self::response(code, ST_FULL, 0), false)
+                    } else {
+                        self.entries[self.len] = Entry { key, value: words[3] };
+                        self.len += 1;
+                        (Self::response(code, ST_OK, 0), false)
+                    }
+                }
+                OP_GET => match self.position(key) {
+                    Some(i) => (Self::response(code, ST_OK, self.entries[i].value), false),
+                    None => (Self::response(code, ST_NOT_FOUND, 0), false),
+                },
+                OP_DELETE => match self.position(key) {
+                    Some(i) => {
+                        let old = self.entries[i].value;
+                        let mut j = i;
+                        while j + 1 < self.len {
+                            self.entries[j] = self.entries[j + 1];
+                            j += 1;
+                        }
+                        self.len -= 1;
+                        (Self::response(code, ST_OK, old), false)
+                    }
+                    None => (Self::response(code, ST_NOT_FOUND, 0), false),
+                },
+                OP_PING => (Self::response(code, ST_OK, CAPACITY as u64), false),
+                OP_SHUTDOWN => (Self::response(code, ST_OK, 0), true),
+                _ => (Self::response(code, ST_BAD, 0), false),
+            }
+        }
+    }
+
+    /// Typed client. A handle names exactly one service incarnation: if that
+    /// server dies, calls fail and the caller must replace this object.
+    pub struct KvClient {
+        rpc: Client,
+        next_nonce: Cell<u64>,
+    }
+
+    impl KvClient {
+        pub const fn new(sender: Sender) -> KvClient {
+            KvClient { rpc: Client::new(sender), next_nonce: Cell::new(1) }
+        }
+
+        fn request(&self, op: u8, key: u64, value: u64) -> Result<ReplyStatus> {
+            let nonce = self.next_nonce.get();
+            self.next_nonce.set(nonce.wrapping_add(1).max(1));
+            let code = op as u64 | nonce << 8;
+            let reply = self.rpc.call(&Message::new([MAGIC, code, key, value]))?;
+            let words = reply.words;
+            if words[0] != MAGIC || words[1] != code {
+                return Err(Error::Invalid);
+            }
+            match words[2] {
+                ST_OK => Ok(ReplyStatus::Ok(words[3])),
+                ST_NOT_FOUND => Ok(ReplyStatus::NotFound),
+                ST_FULL => Ok(ReplyStatus::Full),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        /// Returns the capacity advertised by the live service.
+        pub fn ping(&self) -> Result<usize> {
+            match self.request(OP_PING, 0, 0)? {
+                ReplyStatus::Ok(v) if v as usize <= CAPACITY => Ok(v as usize),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        pub fn put(&self, key: u64, value: u64) -> Result<()> {
+            match self.request(OP_PUT, key, value)? {
+                ReplyStatus::Ok(_) => Ok(()),
+                ReplyStatus::Full => Err(Error::Busy),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        pub fn get(&self, key: u64) -> Result<Option<u64>> {
+            match self.request(OP_GET, key, 0)? {
+                ReplyStatus::Ok(v) => Ok(Some(v)),
+                ReplyStatus::NotFound => Ok(None),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        pub fn delete(&self, key: u64) -> Result<bool> {
+            match self.request(OP_DELETE, key, 0)? {
+                ReplyStatus::Ok(_) => Ok(true),
+                ReplyStatus::NotFound => Ok(false),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        pub fn shutdown(&self) -> Result<()> {
+            match self.request(OP_SHUTDOWN, 0, 0)? {
+                ReplyStatus::Ok(_) => Ok(()),
+                _ => Err(Error::Invalid),
+            }
+        }
+
+        /// Consume this exact service handle without affecting other clients.
+        pub fn close(self) {
+            self.rpc.close()
+        }
+    }
+}

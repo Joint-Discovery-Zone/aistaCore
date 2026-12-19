@@ -264,3 +264,11 @@
 - `test_interrupt_driven_user_uart`：创建 UART IRQ10 通知并授予驱动 slot 0，映射读写 MMIO，验证中断推动真实输出 `aista: user-irq-uart-ok`；随后启动仅阻塞等待通知的驱动，YIELD 后杀死，等待 `status_killed`，清理 TCB/AS 并删除唯一 IRQ 能力，确认能重新绑定 IRQ10；重启的新驱动重新获得 MMIO 与通知能力并输出 `aista: user-irq-uart-restarted`。测试同时证明阻塞等待撤销、能力引用释放/解绑、源复用与重启。
 - `bash scripts/regression.sh smoke`：QEMU -smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 `exited=622 faulted=4 killed=5 bad=4`；新增一个预期被杀死驱动。证据 `docs/evidence/g4/qemu-plic-irq-uart-smoke.log`。同一代码 `regression.sh stress` 8/8 轮四核通过，`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g4/qemu-plic-irq-uart-stress.log`。
 - 仍未完成完整 G4：未实现真实外部输入/U-mode 中断入口、共享中断绑定、DMA/块设备及服务级故障重启；也尚无 G1 剩余故障注入/G3 完整数据面/G5–G7。当前满足的是“真实设备由 U-mode 驱动、由委托中断推进、阻塞死亡清理且可重启”的关键机制增量，不宣称阶段全部通过。
+
+## 2026-12-19 — G5 增量：no_std SDK、真实 KV 资源服务/普通客户端与能力恢复
+
+- 新增 `kernel/users/aista_sdk.rs`：封装 Cap、端点、Sender/Receiver、Notification、一次性 Reply 和同步 RPC；`sdk::kv` 提供固定 8 项、容量满/更新/删除/未找到/关闭语义的 `KvStore` 与类型化 `KvClient`。客户端镜像不手写系统调用或寄存器参数，也不依赖 libstd/libc/分配器。示例和构建步骤见 `docs/SDK_GUIDE.md`。
+- 新增真实用户态 `kernel/users/kv_service.rs` 与 `kernel/users/kv_client.rs`，由用户态 `init` 装载并只授予完成工作所需的方向性能力。正常镜像完成 ping、缺键查询、写入/覆盖、满容量拒绝新键但允许更新已有键、删除与再次查询不存在、以及正常关闭；服务返回真实响应，非内核硬编码结果。
+- 确定性服务死亡测试：旧服务移除在途 GET 后通过通知告知 init，然后阻塞不回复；init 杀死并回收它，客户端的在途调用实际收到 `Error::NoEntry`（不是被误判为缺失键）。客户端关闭旧发送能力；init 回收旧实例后才创建新端点与服务，把降权 send 叶子能力经控制端点交给同一存活客户端。客户端验证新实例为空，执行读写并关闭新实例，退出 0。旧回复无法写入、旧服务状态不泄漏到新实例，内核不管理服务名或恢复策略。
+- `bash scripts/regression.sh smoke`：QEMU `-smp 1/2/4` 全部通过，`QEMU_SMOKE_OK harts=[1 2 4]`；串口证实正常与恢复两个高层客户端 marker，完成计数 `exited=626 faulted=4 killed=6 bad=4`。证据 `docs/evidence/g5/qemu-sdk-kv-service-smoke.log`。
+- 这是 G5 的服务/SDK/实例失效与恢复增量。仍缺持久驱动服务及服务间协作、服务发现/名称解析接口、同一客户端的更多故障类型、共享内存接入高层 SDK、完整指南/示例版本化及 G5 全部门槛；G6/G7 和 G1/G3/G4 的其他未完成项仍在。
