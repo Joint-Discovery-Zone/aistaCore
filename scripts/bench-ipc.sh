@@ -10,7 +10,7 @@ qemu="${QEMU:-qemu-system-riscv64}"
 runs="${BENCH_RUNS:-3}"
 harts_list="${BENCH_HARTS:-1 2 4}"
 timeout_s="${QEMU_TIMEOUT:-30}"
-report="$repo/docs/evidence/perf/ipc-baseline.md"
+report="${BENCH_REPORT:-$repo/docs/evidence/perf/ipc-baseline.md}"
 mkdir -p "$(dirname "$report")"
 AISTA_BENCH_SUITE=1 bash "$repo/kernel/build-standalone.sh" >/dev/null
 {
