@@ -18,7 +18,7 @@
 
 ## 3. 能力、对象与撤销
 
-- 每任务 64 槽，cap 记录 kind、对象索引、对象 generation、slot generation/stamp、rights 与父来源 `(task,slot,stamp)`。对象或槽复用后旧的 generation 不匹配即拒绝；伪造、错误类型、权限不足、越权派生/授权都 fail closed。
+- 每任务 64 槽，cap 记录 kind、对象索引、对象 generation、slot generation/stamp、rights 与父来源 `(task,slot,stamp)`。当前 ABI 的系统调用句柄实际为槽号（`SYS_ENDPOINT` 等返回 `slot as isize`），不携带代次：删除/撤销后的已空槽立即 BADF，但槽被合法复用后，旧数值句柄与新手柄相同，不能由句柄区分旧持有者。这是 R-11 的实质缺口，需代次编码/token 的 ABI 修订；不能把内部 gen 字段表述为已对外提供稳定世代句柄。错误类型、权限不足、越权派生/授权仍 fail closed。
 - `DERIVE` 在调用者表内派生子集权限；`CAP_GRANT(tcb,dst,src,rights)` 需 `RIGHT_GRANT` 并检查目标槽忙/权限，全部成功才安装。`CAP_DELETE` 删除单枚（root 禁止）；`REVOKE(root)` 按来源戳闭包删除所有任务中的活后代、保留根，释放引用但不会拆掉其他独立引用仍钉住的资源。
 - 对象种类：AUTHORITY(1)、ENDPOINT(2)、NOTIFICATION(3)、AS(4)、TASK(5)、FRAME(6)、一次性 REPLY(7)、MMIO(8)。Task 状态含 Created/Ready/Running/BlockedSend/BlockedRecv/BlockedNotify/BlockedWait/BlockedReply/Dead（精确枚举见 `kernel/objects.rs:113-124`）；等待图由任务等待链与对象等待队列管理，`TASK_WAIT` 环拒绝且不留下半阻塞；退出/杀死/故障清理所有队列/回复/能力/AS 引用并唤醒父等待者。
 - 通知为 64 位 word；`WAIT_MASK` 按掩码阻塞消费，`POLL` 非阻塞，多等待者按各自 mask 竞争消费；退出清理等待引用。

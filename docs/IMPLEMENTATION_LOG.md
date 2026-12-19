@@ -377,3 +377,9 @@
 - 修复后 `QEMU_SMP_LIST='1 2 4' bash kernel/test-random.sh` rc=0，`RANDOM_SUITE_OK harts=[1 2 4]`；普通 `scripts/regression.sh smoke` rc=0，`QEMU_SMOKE_OK harts=[1 2 4]`，计数保持 `630/5/9/4`。证据 `docs/evidence/g1/qemu-random-syscall-storm-smp4.log` 与 `qemu-smoke-after-yield-return-fix.log`。G1 仍未关闭：随机风暴没有随机化合法能力/IPC/映射变更，也没有长期属性/ABA 模型验证。
 
 - 修复后另从全新克隆 `/tmp/aista-clean-r31`（HEAD 7c101b5）执行 `bash scripts/regression.sh all`，退出码 0：smoke 1/2/4 `QEMU_SMOKE_OK` 且计数不变；stress 8/8 四核通过；boot 基准 `min=667 median=676 mean=676 max=690` ms（含 init、宿主墙钟）。证据 `docs/evidence/g7/clean-clone-regression-7c101b5.md` 与 `.log.gz`。
+
+### 合法能力槽复用探测与 R-11 缺口确认
+
+- 扩展 opt-in 随机套件：`kernel/users/cap_churn.rs` 两个任务各仅获 `RIGHT_ALLOC_IPC` authority，执行 1024 次 `SYS_ENDPOINT` → 错误类型 `SYS_NOTIFY_SIGNAL` 拒绝 → `SYS_CAP_DELETE` → 旧数值 `SYS_NOTIFY_SIGNAL/CAP_DELETE` 拒绝 → 再次创建。初版错误地断言新手柄数值必须不同于旧值而真实失败，且曾错误假设句柄不能为 0；核对 `cap_alloc_locked` 尾部 `slot as isize`、`cap_alloc_at_locked` 对显式目的槽的支持及 `Cap` 字段后确认：**句柄只是槽索引，槽复用后旧数值句柄与新手柄相同**。因此不能宣称该测试验证了对外 ABA 世代防护。
+- 最终测试只验证合法的创建/删除/错误类型/已删除拒绝/复用循环可推进；两任务×1024 轮，`QEMU_SMP_LIST='1 2 4' bash kernel/test-random.sh` rc=0，`RANDOM_SUITE_OK harts=[1 2 4]`，四核计数 `exited=636 faulted=5 killed=9 bad=4`。证据更新到 `docs/evidence/g1/qemu-random-syscall-storm-smp4.log`（同时含 pseudorandom storm 与 churn 两个 marker）。
+- 结论：R-10/R-11 不能继续称完整“已实现/待强化”；已把 R-11 改为“部分/存在契约缺口”，R-10 改为部分，设计文档说明内部世代 vs 外部槽号的区别。完整修复需要将代次编码进受控句柄或显式 token、改所有 syscall/内核验收/旧调用方并加入旧代次拒绝用例；本轮没有做此 ABI 级重构，是最终交付前明确的开放项。

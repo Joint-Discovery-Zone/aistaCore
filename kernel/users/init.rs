@@ -46,6 +46,7 @@ static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
 static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
+static CAP_CHURN_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_churn.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1435,6 +1436,27 @@ fn test_sdk_kv_service_and_recovery() {
 }
 
 #[cfg(aista_random_suite)]
+fn test_capability_slot_churn() {
+    let mut tasks = [(0usize, 0usize); 2];
+    for slot in 0..2 {
+        tasks[slot] = load_task(CAP_CHURN_IMG, 1024);
+        // The worker receives only authority needed to allocate its own IPC
+        // objects; it never receives the loader's full authority.
+        expect_eq(
+            syscall(SYS_CAP_GRANT, tasks[slot].1, 0, AUTH, RIGHT_ALLOC_IPC),
+            0,
+            "grant churn worker limited allocation authority",
+        );
+        start_task(tasks[slot].1, "start capability slot churn");
+    }
+    for slot in 0..2 {
+        if wait_status(tasks[slot].1) != 0 { fail("capability slot churn exposed stale handle or wrong error"); }
+        cleanup_task(tasks[slot].1, tasks[slot].0);
+    }
+    done("opt-in two tasks churned 1024 create/delete/reuse cycles each with invalid-handle rejection");
+}
+
+#[cfg(aista_random_suite)]
 fn test_randomized_syscall_storm() {
     let mut tasks = [(0usize, 0usize); 4];
     for slot in 0..4 {
@@ -1738,6 +1760,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_injected_reply_receive_retry();
     #[cfg(aista_migrate_suite)]
     test_cooperative_task_migration();
+    #[cfg(aista_random_suite)]
+    test_capability_slot_churn();
     #[cfg(aista_random_suite)]
     test_randomized_syscall_storm();
     #[cfg(aista_bench_suite)]

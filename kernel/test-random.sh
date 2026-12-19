@@ -18,6 +18,7 @@ for harts in $smp_list; do
   if [ "$rc" -ne 0 ]; then echo "FAIL: random suite QEMU -smp $harts rc=$rc" >&2; exit 1; fi
   for needle in \
     "init: opt-in deterministic pseudo-random syscall storm completed without blocking or panic passed" \
+    "init: opt-in two tasks churned 1024 create/delete/reuse cycles each with invalid-handle rejection passed" \
     "init: all checks passed" \
     "AISTA_DONE "; do
     if ! grep -aqF "$needle" "$log"; then echo "FAIL: missing random-suite serial marker for -smp $harts: $needle" >&2; exit 1; fi
