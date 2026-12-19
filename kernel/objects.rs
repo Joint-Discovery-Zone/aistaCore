@@ -1553,6 +1553,25 @@ unsafe fn sys_task_wait(cur: usize, handle: usize, ptr: usize) -> isize {
     if target == cur {
         return ERR_INVAL;
     }
+    // WAIT is a non-blocking graph edge check: reject before changing state
+    // if target already waits (directly or transitively) for the caller.
+    // Otherwise two tasks could both become permanently BlockedWait with no
+    // running task able to exit or be waited on.
+    let mut cursor = target;
+    for _ in 0..=MAX_TASKS {
+        match (*task_ptr(cursor)).state {
+            TaskState::BlockedWait { tcb, .. } => {
+                cursor = tcb as usize;
+                if cursor == cur {
+                    return ERR_BUSY;
+                }
+                if cursor >= MAX_TASKS {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
     let Some(root) = task_root(cur) else { return ERR_FAULT };
     if !user_range_ok(root, ptr, 8, true) {
         return ERR_FAULT;

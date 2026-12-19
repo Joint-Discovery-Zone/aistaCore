@@ -33,6 +33,7 @@ static CAP_RECEIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap
 static SHARED_FRAME_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/shared_frame.bin"));
 static TLB_TOUCHER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/tlb_toucher.bin"));
 static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/frame_sharer.bin"));
+static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -978,6 +979,25 @@ fn test_shared_frame_independent_spaces() {
     done("independent address spaces share one frame with cross-hart stores observed by both tasks");
 }
 
+fn test_task_wait_cycle_rejected() {
+    let a = load_task(WAIT_CYCLER_IMG, 0);
+    let b = load_task(WAIT_CYCLER_IMG, 1);
+    // A may wait for B, and B may wait for A, using explicit TCB grants.
+    expect_eq(syscall(SYS_CAP_GRANT, a.1, 0, b.1, RIGHT_TCTL), 0, "grant B tcb to A");
+    expect_eq(syscall(SYS_CAP_GRANT, b.1, 0, a.1, RIGHT_TCTL), 0, "grant A tcb to B");
+    start_task(a.1, "start first wait-cycle participant");
+    start_task(b.1, "start second wait-cycle participant");
+    // Whichever becomes the second waiter gets ERR_BUSY and exits 77; the
+    // first waiter is woken with that exit status and exits 77 as well. If
+    // cycle rejection is broken both block forever and QEMU reports deadlock.
+    if wait_status(a.1) != 77 || wait_status(b.1) != 77 {
+        fail("task wait cycle was not rejected and unwound via normal exit");
+    }
+    cleanup_task(a.1, a.0);
+    cleanup_task(b.1, b.0);
+    done("task wait cycle rejected with ERR_BUSY and first waiter wakes with normal exit status");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1087,6 +1107,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_shared_frame_zero_copy();
     test_targeted_stale_tlb();
     test_shared_frame_independent_spaces();
+    test_task_wait_cycle_rejected();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");
