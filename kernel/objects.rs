@@ -607,11 +607,41 @@ fn object_alive(cap: &Cap) -> bool {
     }
 }
 
-unsafe fn lookup_cap_raw(cur: usize, handle: usize) -> Option<Cap> {
-    if handle >= MAX_CAPS {
+/// Tagged handles keep the slot in bits 0..7 and the per-slot generation in
+/// bits 16..47. Bit 63 stays clear, so valid handles are non-negative isize.
+const HANDLE_SLOT_MASK: usize = 0xff;
+const HANDLE_RESERVED_MASK: usize = 0xff00;
+const HANDLE_TAG_SHIFT: usize = 16;
+
+unsafe fn encode_handle(slot: usize, stamp: u32) -> isize {
+    (((stamp as usize) << HANDLE_TAG_SHIFT) | slot) as isize
+}
+
+/// Legacy numeric slot values are accepted only for the first installation in
+/// a slot (stamp 1). Every reuse requires the generation-tagged value returned
+/// by creation/receive/resolve. Thus a snapshot taken before deletion can
+/// never name a newly installed capability in the same slot.
+unsafe fn decode_handle(cur: usize, handle: usize) -> Option<usize> {
+    let slot = handle & HANDLE_SLOT_MASK;
+    if slot >= MAX_CAPS || handle & HANDLE_RESERVED_MASK != 0 {
         return None;
     }
-    let cap = (*task_ptr(cur)).caps[handle];
+    let tag = handle >> HANDLE_TAG_SHIFT;
+    let stamp = CAP_STAMPS[cur][slot];
+    if stamp == 0 {
+        return None;
+    }
+    if tag == 0 {
+        if stamp != 1 { return None; }
+    } else if tag > u32::MAX as usize || tag as u32 != stamp {
+        return None;
+    }
+    Some(slot)
+}
+
+unsafe fn lookup_cap_raw(cur: usize, handle: usize) -> Option<Cap> {
+    let slot = decode_handle(cur, handle)?;
+    let cap = (*task_ptr(cur)).caps[slot];
     if cap.valid { Some(cap) } else { None }
 }
 
@@ -681,8 +711,7 @@ unsafe fn cap_alloc_locked(
         parent_slot: parent.1,
         parent_stamp: parent.2,
     };
-    let _ = stamp;
-    slot as isize
+    encode_handle(slot, stamp)
 }
 
 /// Install a capability at an explicit receiver-chosen slot. Used by
@@ -1159,7 +1188,7 @@ pub unsafe fn install_bootstrap_task(as_idx: usize, entry: usize, sp: usize) -> 
         NO_PARENT,
         false,
     );
-    if slot != 0 {
+    if slot != encode_handle(0, 1) {
         // Slot 0 is always free in the freshly initialized TCB.
         return None;
     }
@@ -1243,23 +1272,32 @@ unsafe fn sys_derive(cur: usize, old_handle: usize, requested: usize) -> isize {
     if req & !old.rights != 0 {
         return ERR_PERM;
     }
-    let parent_stamp = CAP_STAMPS[cur][old_handle];
+    let Some(old_slot) = decode_handle(cur, old_handle) else { return ERR_BADF; };
+    let parent_stamp = CAP_STAMPS[cur][old_slot];
     cap_alloc_locked(
         cur,
         old.kind,
         old.idx as usize,
         old.gen,
         req,
-        (cur as u16, old_handle as u16, parent_stamp),
+        (cur as u16, old_slot as u16, parent_stamp),
         true,
     )
 }
 
 unsafe fn sys_cap_delete(cur: usize, handle: usize) -> isize {
-    if handle >= MAX_CAPS {
-        return ERR_BADF;
-    }
-    if cap_remove_locked(cur, handle) { 0 } else { ERR_BADF }
+    let Some(slot) = decode_handle(cur, handle) else { return ERR_BADF; };
+    if cap_remove_locked(cur, slot) { 0 } else { ERR_BADF }
+}
+
+unsafe fn sys_cap_resolve(cur: usize, raw_slot: usize) -> isize {
+    if raw_slot >= MAX_CAPS { return ERR_BADF; }
+    let slot = raw_slot;
+    let cap = (*task_ptr(cur)).caps[slot];
+    if !cap.valid || !object_alive(&cap) { return ERR_BADF; }
+    let stamp = CAP_STAMPS[cur][slot];
+    if stamp == 0 { return ERR_BADF; }
+    encode_handle(slot, stamp)
 }
 
 const MARK_WORDS: usize = (MAX_TASKS * MAX_CAPS + 63) / 64;
@@ -1278,8 +1316,9 @@ unsafe fn sys_revoke(cur: usize, handle: usize) -> isize {
     if !object_alive(&root_cap) {
         return ERR_BADF;
     }
+    let Some(root_slot) = decode_handle(cur, handle) else { return ERR_BADF; };
     let mut marked = [0u64; MARK_WORDS];
-    mark_bit(&mut marked, cur, handle);
+    mark_bit(&mut marked, cur, root_slot);
     loop {
         let mut changed = false;
         for t in 0..MAX_TASKS {
@@ -1309,7 +1348,7 @@ unsafe fn sys_revoke(cur: usize, handle: usize) -> isize {
     }
     for t in 0..MAX_TASKS {
         for s in 0..MAX_CAPS {
-            if is_marked(&marked, t, s) && !(t == cur && s == handle) {
+            if is_marked(&marked, t, s) && !(t == cur && s == root_slot) {
                 cap_remove_locked(t, s);
             }
         }
@@ -1364,7 +1403,8 @@ unsafe fn sys_cap_grant(
             return ERR_BUSY;
         }
     }
-    let parent_stamp = CAP_STAMPS[cur][src_handle];
+    let Some(src_slot) = decode_handle(cur, src_handle) else { return ERR_BADF; };
+    let parent_stamp = CAP_STAMPS[cur][src_slot];
     cap_alloc_at_locked(
         target,
         dest_slot,
@@ -1372,7 +1412,7 @@ unsafe fn sys_cap_grant(
         src.idx as usize,
         src.gen,
         req,
-        (cur as u16, src_handle as u16, parent_stamp),
+        (cur as u16, src_slot as u16, parent_stamp),
         true,
     )
 }
@@ -1426,6 +1466,7 @@ unsafe fn sys_frame_donate(cur: usize, frame_handle: usize) -> isize {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let Some(frame_slot) = decode_handle(cur, frame_handle) else { return ERR_BADF; };
     let ppn = cap.idx as usize;
     if !crate::memory::bank_frame(ppn) {
         return ERR_BUSY;
@@ -1434,9 +1475,9 @@ unsafe fn sys_frame_donate(cur: usize, frame_handle: usize) -> isize {
     // reference. Do not decrement it: clear the handle and advance its stamp.
     let c = {
         let t = &mut *task_ptr(cur);
-        let c = t.caps[frame_handle];
-        t.caps[frame_handle] = EMPTY_CAP;
-        bump_stamp(cur, frame_handle);
+        let c = t.caps[frame_slot];
+        t.caps[frame_slot] = EMPTY_CAP;
+        bump_stamp(cur, frame_slot);
         c
     };
     let _ = c;
@@ -1603,6 +1644,10 @@ unsafe fn sys_task_create(
     let t = &mut *task_ptr(slot);
     let gen = next_gen16(t.gen);
     *t = EMPTY_TASK;
+    // A fresh TCB is a fresh capability-table owner even when the task pool
+    // index is reused; old task stamps must not make its legacy first-install
+    // handles look stale.
+    for s in 0..MAX_CAPS { CAP_STAMPS[slot][s] = 0; }
     t.gen = gen;
     t.refs = 1; // scheduler reference
     t.state = TaskState::Created;
@@ -2290,6 +2335,7 @@ unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let Some(reply_slot) = decode_handle(cur, handle) else { return ERR_BADF; };
     let Some(root) = task_root(cur) else { return ERR_FAULT };
     let mut msg = EMPTY_MSG;
     if copy_from_user(root, ptr, &mut msg.bytes).is_err() {
@@ -2302,7 +2348,7 @@ unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
     };
     if replied || cancelled || caller == NO_OBJ || caller as usize >= MAX_TASKS {
         // Consume even a stale/cancelled capability so it cannot be replayed.
-        cap_remove_locked(cur, handle);
+        cap_remove_locked(cur, reply_slot);
         return ERR_NOENT;
     }
     let c = caller as usize;
@@ -2311,7 +2357,7 @@ unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
         _ => false,
     };
     if !still_waiting {
-        cap_remove_locked(cur, handle);
+        cap_remove_locked(cur, reply_slot);
         return ERR_NOENT;
     }
     {
@@ -2331,7 +2377,7 @@ unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
         (*task_ptr(c)).state = TaskState::Running;
         finish_task_locked(c, status_fault(ERR_FAULT as usize), FinishKind::Faulted);
     }
-    cap_remove_locked(cur, handle);
+    cap_remove_locked(cur, reply_slot);
     0
 }
 
@@ -2493,6 +2539,7 @@ pub unsafe fn sys_dispatch(
         SYS_MMIO_CREATE => sys_mmio_create(cur, a0, a1, a2),
         SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
         SYS_RDTIME => crate::memory::read_time() as isize,
+        SYS_CAP_RESOLVE => sys_cap_resolve(cur, a0),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
             INJECT_USER_COPY.store(1, core::sync::atomic::Ordering::SeqCst);

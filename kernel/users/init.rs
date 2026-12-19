@@ -1453,7 +1453,7 @@ fn test_capability_slot_churn() {
         if wait_status(tasks[slot].1) != 0 { fail("capability slot churn exposed stale handle or wrong error"); }
         cleanup_task(tasks[slot].1, tasks[slot].0);
     }
-    done("opt-in two tasks churned 1024 create/delete/reuse cycles each with invalid-handle rejection");
+    done("opt-in two tasks churned 1024 create/delete/reuse cycles each rejecting stale tagged and legacy handles");
 }
 
 #[cfg(aista_random_suite)]

@@ -101,6 +101,9 @@ pub const SYS_RDTIME: usize = 39;
 /// Test-build only: arm one deterministic userspace copy fault (0 to arm).
 /// Kernels without `aista_fault_suite` return `ERR_NOSYS`.
 pub const SYS_TEST_FAULT: usize = 40;
+/// Resolve a non-empty local slot to a fresh generation-tagged handle.
+/// `a0` is the slot/index; deleting/reusing a slot still invalidates old tags.
+pub const SYS_CAP_RESOLVE: usize = 41;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

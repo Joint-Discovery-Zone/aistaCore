@@ -398,3 +398,10 @@
 
 - 新增 `docs/adr/0020-generation-tagged-handles.md`，明确 64 位受控句柄需绑定槽标签与对象 generation、系统调用集中解码、删除递增标签、接收迁移生成新标签、grant 返回通道与旧值不得自动升级；列出同槽删除复用/跨任务传递/SMP 并发旧句柄等必需负例。R-11 行链接该提议。
 - 本提交只做设计，不改 ABI、不提升 R-10/R-11 状态。实现仍需全量 syscall/SDK/init/验收迁移与实际 QEMU 通过。
+
+### Round 36：世代标签句柄核心实现（QEMU 实跑）
+
+- 用户明确调整验收范围：v1.0 仅要求 QEMU 内完整实现，裸机归入 2.0，并授权推送。本轮真正实现 ADR-0020 的核心而非只写提案：`kernel/abi.rs` 加 `SYS_CAP_RESOLVE=41`；`objects.rs` 的 `encode_handle/decode_handle` 将 per-task slot stamp 编到 bits16..47，低8位槽、bits8..15保留为0；所有创建返回标签，`CAP_DELETE/DERIVE/REVOKE/CAP_GRANT` 源、`REPLY`、`FRAME_DONATE` 使用解码槽，阻塞 RECV_REPLY 返回标签。删除/移动/消耗后 bump stamp 让旧标签失效。
+- 任务索引复用会从 `CAP_STAMPS[slot]` 清空该新 TCB 行，避免旧任务 stamps 使新任务的首次安装裸槽失效。兼容策略：裸槽号仅 stamp==1 时接受；槽复用后必须持有新标签或由本任务显式 `SYS_CAP_RESOLVE(slot)` 获取新标签，旧标签不能被解析复活。实际调试依次修正：任务 stamp 未重置导致 waiter 裸0拒绝、阻塞 RECV_REPLY 直投把编码误当槽、`sys_reply` 消费仍传 tag 导致重放没失效、`FRAME_DONATE` 仍以 tag 索引、RESOLVE 错把裸槽当句柄解码。
+- `cap_churn.rs` 增强：每轮旧标签与新创建标签不同；旧带标签信号/删除在复用后都 BADF；旧裸槽也 BADF；RESOLVE 返回新标签，删除新标签成功后重放 BADF。`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0：`RANDOM_SUITE_OK harts=[1 2 4]`；`bash scripts/regression.sh all` rc=0：smoke -smp1/2/4、stress8/8、boot 7样本。证据保存 `docs/evidence/g1/qemu-random-tagged-handles-smp4.log`。旧 `qemu-random-syscall-storm-smp4.log` 保留为修复前缺口证据。
+- 状态更新：ADR-0020 标为核心已实现；R-10/R-11 更新为核心已实现（QEMU），保留明确限制——旧首次安装裸槽兼容和 `SYS_CAP_SEND`/SDK 的 u16 原始槽数组尚未迁移为带标签传递。不能宣称全部兼容接口已完成。
