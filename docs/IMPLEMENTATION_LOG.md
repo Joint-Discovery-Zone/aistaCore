@@ -454,3 +454,7 @@
 
 - ABI 新增 `SYS_ACCOUNTING=45`：所有参数必须零，否则 INVAL；持全局锁读取 TASKS/ENDPOINTS/NOTIFICATIONS/ADDRESS_SPACES/ARENA/PAGE_IS_FRAME 占用，小端字节打包 tasks,endpoints,notifications,spaces,frames,arena,0,0。SDK 增 `accounting_snapshot()`。`kernel/users/init.rs::test_accounting_observation` 校验字段上界/实际下界、无效保留参数及重复读取相等；首次断言误要求至少一页当前用户帧，实际初始化早期 arena25 页但活跃用户帧0，修正为允许0并保留 frames<=arena。`-smp1/2/4` smoke通过，`ABI_CHECK_OK syscalls=44 numbers=1..45 dispatch=44 errors=9`。
 - 记录为 R-06 可观察性增量，不是统一分配器：对象表/内核栈/消息槽仍静态，未覆盖全部内存或提供配额。更新 ABI 文档/计数与 REQUIREMENTS/RELEASE_AUDIT。
+
+### 扩展 Round 54：占用快照合入后的全套复验
+
+- 在 `2af1ab9` 上实跑 `bash kernel/test-random.sh` rc=0（`RANDOM_SUITE_OK harts=[4 4]`）与 `bash scripts/regression.sh all` rc=0（smoke 含 ABI 检查、8 轮四核 stress、启动基准）。保存 `docs/evidence/g7/random-2af1ab9.out`、`docs/evidence/g7/regression-2af1ab9.log.gz`。仅测试证据与日志更新，不改变剩余门槛或签收状态。
