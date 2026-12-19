@@ -17,6 +17,8 @@ stress() {
     done
   fi
 }
+# 所有模式先检查 ABI 源码、文档调用表与分派符号是否同步。
+python3 "$repo/scripts/check-abi.py"
 case "$mode" in
   smoke) smoke ;;
   stress) stress ;;

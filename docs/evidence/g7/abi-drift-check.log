@@ -1,0 +1,2 @@
+ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=not-checked
+QEMU_SMOKE_OK harts=[1 2 4]

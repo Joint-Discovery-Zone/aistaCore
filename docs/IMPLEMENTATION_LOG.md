@@ -435,3 +435,8 @@
 - 用户要求继续一次性完成 v1.0；先以用户明确指令恢复持续目标并扩大目标轮数。实现最小 R-16 策略分离：`kernel/abi.rs` 新增 `SYS_SCHED_POLICY=43` 与 `SYS_TASK_PRIORITY=44`；Task 增 `priority: u8`（EMPTY_TASK 清零，init=7）。`kernel/main.rs` 将就绪选取拆为独立 `SCHEDULER_POLICY`：默认 RoundRobin 保持原选择；FixedPriority 每 hart 选择最大权重、平手沿用轮转游标。优先级不授予权限，新模式不是跨 hart 全局屏障。
 - `objects.rs` 的 43 要求携带 `RIGHT_ALLOC_TASK` 的 authority、mode 仅 0/1；44 要求目标 TCB 当前带标签能力及 TCTL，priority 仅 0..=7，Dead/无效拒绝。新增 `kernel/users/sched_worker.rs` 探针/guard；init 新验收设 low=0、三个 guard=4、high=5，在固定优先级下等待高任务通知后，低任务仍未运行（POLL=AGAIN）；低任务随后完成并返回通知，最终恢复 RoundRobin。首次 -smp2 失败是空闲 hart 同时公平运行低权重任务，证明测试需占位而非可忽略的真实 SMP 现象；加入三 guard 后 -smp1/2/4 全部 `init: all checks passed`、`QEMU_SMOKE_OK harts=[1 2 4]`。
 - 新增三个正常退出 guard 使普通验收计数由 exited=630 变为 exited=635（faulted=5/killed=9/bad=4 均为预期负例），更新 `kernel/test-qemu.sh`、README、REQUIREMENTS 当前数值；未改历史日志。R-16 更新为 QEMU 最小机制已实现，保留内核接口而非用户态可下载策略、无实时/公平性证明的限制。
+
+### 扩展 Round 41：ABI 调用表机器漂移检查
+
+- 新增 `scripts/check-abi.py`：解析 `kernel/abi.rs` 的 `SYS_*` 编号、`docs/MICROKERNEL.md` §4 调用表以及 `kernel/objects.rs`/`main.rs` 的 `SYS_* =>` 分派（含 `SYS_TEST_FAULT if ... =>` 条件臂）；核对两边符号/编号完全一致、无重复编号且每个常量确有分派入口。首次实跑发现正则未识别带 `if` 的测试专用臂，修正后通过。集成 `scripts/regression.sh` 所有模式在构建前运行，ABI 漂移将非零退出阻止后续验收。
+- 实际输出 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=not-checked`；`bash scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 全过，保存 `docs/evidence/g7/abi-drift-check.log`。R-28 更新为“部分（调用表机器检查）”，R-27/审计明确该检查不覆盖错误值、结构偏移或参数×错误语义矩阵，完整 v1.0 仍未签收。

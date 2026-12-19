@@ -26,6 +26,8 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
   bash scripts/regression.sh smoke
 ```
 
+每个回归模式先运行 `python3 scripts/check-abi.py`，检查 `kernel/abi.rs`、ABI 文档调用表与内核分派符号是否漂移（只覆盖调用名、编号和分派存在性）。
+
 更细的配置仍可直接调用内核脚本：`QEMU_SMP_LIST=4 bash kernel/test-qemu.sh`、`AISTA_STRESS_RUNS=5 bash scripts/regression.sh stress`。
 
 ## 当前已验证范围

@@ -34,6 +34,7 @@
 | 性能 | 一键基准记录空只读 syscall、通知对、无竞争 yield、call/reply 分布/吞吐及 hart 位置。合入并实跑了只读 `SYS_HARTID`/`SYS_RDTIME` 旁路全局锁：前后各 3 次 QEMU 虚拟时基对照，详见 §3。其余共享状态路径仍经全局锁。 |
 
 | 调度策略新增验收 | `QEMU_SMP_LIST="1 2 4" bash scripts/regression.sh smoke` rc=0，三个配置均 all checks passed；`bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0。普通测试计数为 635/5/9/4（新增三 guard 正常退出，负例计数不变） | [策略验收日志](evidence/sched/qemu-scheduler-policy.log)、[完整回归摘要](evidence/g7/regression-scheduler-policy.log.gz) |
+| ABI 漂移机器检查 | `python3 scripts/check-abi.py` 输出 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=not-checked`；`bash scripts/regression.sh smoke` 先过该检查，再通过 `-smp 1/2/4`。检查仅覆盖调用名/编号及分派存在性，不替代逐参数×逐错误契约。 | [ABI 检查记录](evidence/g7/abi-drift-check.log) |
 ## 3. 当前验证证据（QEMU 8.2.2 + rustc 1.85.1）
 
 | 验证 | 结果 | 证据 |
@@ -61,7 +62,7 @@
 4. **调度/并发证明有限。** R-16 已最小实现可选 RoundRobin/FixedPriority 策略和
    权重接口，但不是用户态可下载策略者或严格全局优先级屏障，不保证实时性/公平性；
    G1 的迁移是自然调度下协作观测，全路径故障注入、长期合法变更随机并发、形式化
-   线性化证明未完成。R-14 状态机表、R-27/R-28 完整 ABI 逐调用契约与漂移检查仍是
+   线性化证明未完成。R-14 状态机表、R-27 逐调用×逐错误 ABI 矩阵仍是
    中期状态。不能由有限随机通过推导“无竞态/无 ABA”。
 5. **设备/服务栈为最小纵向切片。** 只有 QEMU UART 驱动；无一般设备模型、DMA/IOMMU、
    完整监督/资源管理及冻结版本 SDK。真实硬件 E3 留待 2.0。
@@ -84,5 +85,5 @@ BENCH_RUNS=3 BENCH_REPORT=/tmp/aista-ipc.md bash scripts/bench-ipc.sh
 ```
 
 最终签署建议：以当前 `main` 作为可运行、可复现、诚实标注剩余门槛的 QEMU 发布
-候选/审计版本；完成 §4 的 G3 通用资源、G6 共享 IPC 优化、调度策略扩展/ABI 收口及对应
+候选/审计版本；完成 §4 的 G3 通用资源、G6 共享 IPC 优化、调度策略扩展/ABI 错误契约收口及对应
 证据后，才标记完整 v1.0。
