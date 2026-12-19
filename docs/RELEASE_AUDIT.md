@@ -35,6 +35,7 @@
 
 | 调度策略新增验收 | `QEMU_SMP_LIST="1 2 4" bash scripts/regression.sh smoke` rc=0，三个配置均 all checks passed；`bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0。普通测试计数为 635/5/9/4（新增三 guard 正常退出，负例计数不变） | [策略验收日志](evidence/sched/qemu-scheduler-policy.log)、[完整回归摘要](evidence/g7/regression-scheduler-policy.log.gz) |
 | ABI 漂移机器检查 | `python3 scripts/check-abi.py` 输出 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=not-checked`；`bash scripts/regression.sh smoke` 先过该检查，再通过 `-smp 1/2/4`。检查仅覆盖调用名/编号及分派存在性，不替代逐参数×逐错误契约。 | [ABI 检查记录](evidence/g7/abi-drift-check.log) |
+| 对象状态表 | `docs/MICROKERNEL.md` §3.1 增 Task、Capability、Endpoint/Reply、Notification、AS、Frame/MMIO 状态/所有权、转移入口、线性化及回收失效表。它是代码审计摘要；全局锁内提交的论证与测试不构成形式化线性化证明。 | [生命周期摘要](MICROKERNEL.md) |
 ## 3. 当前验证证据（QEMU 8.2.2 + rustc 1.85.1）
 
 | 验证 | 结果 | 证据 |

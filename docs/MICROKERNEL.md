@@ -24,6 +24,22 @@
 - 通知为 64 位 word；`WAIT_MASK` 按掩码阻塞消费，`POLL` 非阻塞，多等待者按各自 mask 竞争消费；退出清理等待引用。
 - MMIO 能力由 authority 的 `RIGHT_ALLOC_MMIO` 创建，只允许受控低端设备窗口；`MMIO_MAP` 强制 U 页映射和授权 prot，映射变更同样进入全局 shootdown。PLIC 中断绑定通知，必须先 claim/处理再 ack/complete，驱动死亡解绑并允许重启。
 
+
+### 3.1 对象生命周期与线性化边界（实现审计表）
+
+下表是对当前代码的审计摘要，不是形式化证明。除 §5 的两个只读快路径外，对象表、能力表、等待队列与页表结构的变更都在内核全局锁内提交；TLB 等锁路径先服务 shootdown。客户机观察点在释放锁并返回/切换到 U-mode 后生效。持有能力引用不等同于拥有对象使用权：每次调用仍检查有效标签、对象种类、世代与权限。
+
+| 对象 | 状态/所有权字段 | 合法转移（实现入口） | 回收与可观察失效 |
+|---|---|---|---|
+| Task | `Unused → Created → Ready ↔ Running`；阻塞态 `BlockedSend/Recv/Notify/Wait/Reply`；终态 `Dead`；`refs` 含调度器引用及能力引用 | `task_create` 建 Created；`task_start`→Ready；调度器选中→Running；yield/时间片/软中断→Ready；阻塞调用入队并置对应 Blocked；完成/唤醒→Ready；`task_wait` 可阻塞于 BlockedWait；`exit` 或 `kill`→Dead；Running 被杀先置 `kill_pending` 并 IPI，在目标下次陷阱由内核完成终止 | `finish_task_locked` 解绑等待、释放能力与 AS 所有权/引用、记录退出状态并唤醒 waiter；能力引用使 Dead TCB 保留为僵尸，最后引用释放后槽可复用，世代递增、旧标签拒绝 |
+| Capability/槽 | 每槽 valid、对象种类/索引/世代、权限、槽 stamp；来源 `(task,slot,stamp)` | 创建/派生/显式解析/授权安装得到带标签句柄；发送/调用时在最终成功路径原子移动并清源槽；`CAP_DELETE` 删除非根；`REVOKE(root)` 删除来源闭包中的活后代而保留根 | 删除、移动、消耗、撤销或任务清理后标签失效；世代/槽戳不符拒绝；对象引用随活能力持有/释放；根撤销与最终提交在全局锁下线性化，失败不半移动多能力 |
+| Endpoint/Reply | Endpoint 有世代、引用、有界消息队列及收发等待队列；Reply 有 caller、回复/取消标志 | Endpoint 由 authority 创建；发送在直接交付/入队/阻塞间择一；接收在取消息/接受发送者/阻塞间择一；Call 创建一次性 Reply 并移交给服务；服务 `REPLY` 只允许一次回复并唤醒调用者；调用者取消/死亡使在途 Reply 失效 | 成功回复或显式取消后重放拒绝；端点死亡/清理由对象引用及队列清理决定；回复缓冲的用户复制失败保持调用仍在队列可重试（测试钩子验证），失败路径不能既交付又保留 |
+| Notification | 世代、引用、64 位 word、等待队列、绑定 IRQ | authority/IRQ 绑定创建；signal 原子 OR 并唤醒满足 mask 的等待者；wait 消费满足位、超时/条件由用户态实现；masked wait 与多 waiter 竞争在锁内结算 | 最后一个引用释放时禁用绑定 IRQ 并清等待引用；阻塞任务死亡从队列移除；旧世代/被撤销标签失效 |
+| AddressSpace | 世代、引用、Sv39 根、owner task、映射项、全局 TLB 代际 | authority 创建；MAP/UNMAP/PROTECT/MMIO_MAP 检查能力、范围与冲突并更新页表；PROTECT 只允许降权子集；共享 AS 的映射变化触发同步 shootdown | owner 退出或最后引用释放后，在确认其他 hart 已刷新后销毁用户页表并释放页帧/中间表引用；仍在线任务不能借用永久 BUSY 绕过刷新 |
+| Frame/MMIO | 对象世代、引用；页帧还记录分配/映射/内核 ARENA 来源；MMIO 固定受控窗口 | 页帧分配/捐赠/映射增加对应引用，解除映射/删除能力/销毁 AS 释放引用；MMIO 能力仅覆盖批准窗口，按授权 prot 强制 U 映射；映射与取消映射均进入 shootdown | 页帧引用归零且所有危险映射已全局失效后归还 ARENA；MMIO 引用归零后可复用，旧带标签句柄因世代/槽戳失效；内核不会在未确认刷新时覆写旧映射帧 |
+
+仍缺逐对象时序图、弱内存模型形式化或自动化状态机模型检查；这些缺口保留在 R-14/G1 的未完成项中。
+
 ## 4. 系统调用 ABI
 
 `ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。**所有接收能力句柄的参数使用 64 位带标签句柄**（低 16 位槽、上部槽 stamp；由创建/派生/接收/授权返回，或由 `CAP_RESOLVE` 显式解析当前本地槽）。裸槽只在首次安装（`stamp==1`）兼容；删除、移动或槽复用后旧标签和旧裸槽均拒绝，错误为 `ERR_BADF`。`CAP_GRANT` 的 `dst_slot`、`RECV_REPLY`/`RECV_CAPS` 的目的槽是裸槽索引，返回值/接收安装后必须使用内核返回或解析出的当前标签。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。

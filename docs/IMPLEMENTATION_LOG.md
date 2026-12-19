@@ -440,3 +440,8 @@
 
 - 新增 `scripts/check-abi.py`：解析 `kernel/abi.rs` 的 `SYS_*` 编号、`docs/MICROKERNEL.md` §4 调用表以及 `kernel/objects.rs`/`main.rs` 的 `SYS_* =>` 分派（含 `SYS_TEST_FAULT if ... =>` 条件臂）；核对两边符号/编号完全一致、无重复编号且每个常量确有分派入口。首次实跑发现正则未识别带 `if` 的测试专用臂，修正后通过。集成 `scripts/regression.sh` 所有模式在构建前运行，ABI 漂移将非零退出阻止后续验收。
 - 实际输出 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=not-checked`；`bash scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 全过，保存 `docs/evidence/g7/abi-drift-check.log`。R-28 更新为“部分（调用表机器检查）”，R-27/审计明确该检查不覆盖错误值、结构偏移或参数×错误语义矩阵，完整 v1.0 仍未签收。
+
+### 扩展 Round 42：对象生命周期与线性化边界表（R-14 部分收口）
+
+- 基于 `kernel/objects.rs` 实际 `TaskState`（Unused/Created/Ready/Running/BlockedSend/Recv/Notify/Wait/Reply/Dead）、`Reply` 标志、`finish_task_locked`、对象创建/移动/撤销入口，在 `docs/MICROKERNEL.md` §3.1 补 Task、Capability/槽、Endpoint/Reply、Notification、AS、Frame/MMIO 的状态/所有权、合法转移、线性化和回收可观察失效表。明确除两个只读快路径外状态在全局锁提交，持能力引用不等于永久对象使用权；TLB 抢在危险回收前同步。
+- REQUIREMENTS R-14 改为“部分（状态表已补）”；RELEASE_AUDIT §3 增证据、§4 承认无时序图/弱内存/形式化或模型检查。未改内核代码/ABI，本次为审计文档增量，不宣称 G1 或 v1.0 已完成。
