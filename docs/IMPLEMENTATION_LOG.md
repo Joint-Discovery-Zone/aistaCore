@@ -335,3 +335,9 @@
 - 新增 `kernel/test-fault.sh`（默认独立产物目录 `target/qemu-fault`，不覆盖普通构建）：使用真实 U-mode `replier` 的 arg=4 分支，先武装一次注入，首次 `SYS_RECV_REPLY` 必须返回 `ERR_FAULT`；随后同一端点、槽与缓冲重试，必须看到原请求，成功安装 Reply 并只回复一次，原阻塞 `SYS_CALL` 校验应答内容并返回。该路径验证 kernel 在注入失败点之前没有出队、没有安装半成品 Reply、没有丢唤醒，失败后可完整重试。
 - 验证：`bash kernel/test-fault.sh` rc=0，三个配置均输出专门 marker，`FAULT_SUITE_OK harts=[1 2 4]`，结束计数 `exited=631 faulted=5 killed=9 bad=4`（额外正常退出的 replier）。证据 `docs/evidence/g1/qemu-injected-recv-copy-fault.log`。普通 `bash scripts/regression.sh smoke` 在改动后重新通过 `-smp 1/2/4`，`QEMU_SMOKE_OK harts=[1 2 4]`，证据 `docs/evidence/g1/qemu-smoke-after-fault-suite.log`。
 - 范围：这是一个确定的、可重试路径故障注入，不是全 syscall 每阶段的系统化故障注入；G1 尚未覆盖的任务迁移定向用例与更大范围并发验证仍待完成，不宣称 G1 关闭。
+
+## 2026-12-19 — G7 文档审计（二）：R-01…R-29 中期复核
+
+- 重写 `docs/REQUIREMENTS.md`：删除已严重过期且互相矛盾的“无 SDK/无真实驱动/无共享/未开始 G3–G6”初始快照表，改为基于当前提交 `9c95052` 的保守逐项追踪；保留历史链接说明并明确旧快照仅存在于日志，不删除历史。
+- 状态没有虚升：没有任何 R 项标为完整最终“满足”；R-16 调度策略分离与 R-25 有依据且已合入的性能优化仍为未实现；R-03/04/06/07/08/14/18/27/28/29 等保留具体缺口。G0 完成；G1/G2 未关闭（G2 核心能力已 E2 实跑）；G3–G6 部分完成；G7 明确未通过。
+- 补齐可复现入口 smoke、stress、bench-ipc、UART RX、opt-in fault suite，并区分 E0/E1/E2/E3；本次仅文档，无新代码运行声称。README 链接改为指向已更新追踪表，并删除重复的历史快照免责声明。
