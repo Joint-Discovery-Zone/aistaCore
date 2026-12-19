@@ -98,6 +98,9 @@ pub const SYS_MMIO_MAP: usize = 38;
 /// Read the monotonic virtual timebase (64-bit ticks). Takes no arguments and
 /// has no side effects; benchmark clients pair it with ordinary syscalls.
 pub const SYS_RDTIME: usize = 39;
+/// Test-build only: arm one deterministic userspace copy fault (0 to arm).
+/// Kernels without `aista_fault_suite` return `ERR_NOSYS`.
+pub const SYS_TEST_FAULT: usize = 40;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

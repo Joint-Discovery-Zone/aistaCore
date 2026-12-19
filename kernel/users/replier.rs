@@ -27,6 +27,15 @@ const REPLY_MAGIC: u64 = 0x5245_504c_594f_4b31;
 #[inline(never)]
 pub extern "C" fn service_main(arg: usize) -> ! {
     let mut request = [0u64; 4];
+    if arg == 4 {
+        // Opt-in fault suite: arm one copy fault. The first receive must fail
+        // before installing Reply or dequeuing the call; retrying the same
+        // slot/buffer must observe the original request and permit one reply.
+        if syscall(SYS_TEST_FAULT, 0, 0, 0, 0) != 0 { exit(13); }
+        if syscall(SYS_RECV_REPLY, 0, request.as_mut_ptr() as usize, 12, 0) != ERR_FAULT {
+            exit(14);
+        }
+    }
     let rc = syscall(
         SYS_RECV_REPLY,
         0,

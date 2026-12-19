@@ -10,6 +10,12 @@ use crate::*;
 use aista_abi::*;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use memory::*;
+#[cfg(aista_fault_suite)]
+static INJECT_USER_COPY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(aista_fault_suite)]
+unsafe fn injected_copy_fault() -> bool {
+    INJECT_USER_COPY.compare_exchange(1, 0, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::Relaxed).is_ok()
+}
 
 pub const MAX_TASKS: usize = 16;
 pub const MAX_CAPS: usize = 64;
@@ -2236,6 +2242,10 @@ unsafe fn sys_recv_reply(cur: usize, handle: usize, ptr: usize, slot: usize) -> 
         if msg.caps_count != 0 {
             return ERR_INVAL;
         }
+        #[cfg(aista_fault_suite)]
+        if injected_copy_fault() {
+            return ERR_FAULT;
+        }
         if copy_to_user(root, ptr, &msg.bytes).is_err() {
             return ERR_FAULT;
         }
@@ -2483,6 +2493,11 @@ pub unsafe fn sys_dispatch(
         SYS_MMIO_CREATE => sys_mmio_create(cur, a0, a1, a2),
         SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
         SYS_RDTIME => crate::memory::read_time() as isize,
+        #[cfg(aista_fault_suite)]
+        SYS_TEST_FAULT if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
+            INJECT_USER_COPY.store(1, core::sync::atomic::Ordering::SeqCst);
+            0
+        }
         _ => ERR_NOSYS,
     }
 }

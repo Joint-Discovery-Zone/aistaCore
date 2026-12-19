@@ -34,6 +34,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
   --emit=dep-info="$out/abi.d",link -o "$out/libaista_abi.rlib" "$repo/kernel/abi.rs"
 
 # Test payloads are built before init because init embeds their raw images.
+kernel_suite=()
 for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc init; do
   init_suite=()
   if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
@@ -41,6 +42,10 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
   fi
   if [ "$service" = init ] && [ "${AISTA_BENCH_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_bench_suite)
+  fi
+  if [ "$service" = init ] && [ "${AISTA_FAULT_SUITE:-0}" = 1 ]; then
+    init_suite+=(--cfg aista_fault_suite)
+    kernel_suite+=(--cfg aista_fault_suite)
   fi
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
     "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
@@ -52,7 +57,7 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
 done
 
 AISTA_OUT="$out" "$rustc" --crate-name aista_kernel --crate-type bin \
-  "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
+  "${common[@]}" "${kernel_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
   -C link-arg=--gc-sections -C link-arg=--no-relax \
   --extern aista_abi="$out/libaista_abi.rlib" --emit=dep-info="$out/kernel.d",link -o "$out/kernel/kernel.elf" "$repo/kernel/main.rs"
 echo "built: $out/kernel/kernel.elf and init/echo/probe/child/waiter/spinner images"

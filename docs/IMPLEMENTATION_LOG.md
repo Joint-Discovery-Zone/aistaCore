@@ -328,3 +328,10 @@
 
 - 对照当前代码、最终 smoke 计数与实施日志重写 README 的范围声明：明确 G0 完成但 v1.0 验收未完成；删除“无零拷贝共享/无 SDK/无真实 U-mode 驱动/RPC/共享帧”等已被 G2–G6 增量推翻的旧句子，改列仍然真实存在的边界（单锁、静态对象/内核栈、限定内联 IPC、驱动纵向切片、无 E3/ABI 冻结、G1 仍有任务迁移与系统化故障注入缺口）。
 - 将普通结束计数从旧基线 607/2/2/1 更正为当前实跑 630/5/9/4；标明 REQUIREMENTS 的旧行仍是初始快照，不能单独当作最新能力声明。本次仅文档修订，无内核改动；验证采用刚提交 1575834 的 smoke（1/2/4）与 stress（四核 8/8）实跑结果。
+
+## 2026-12-19 — G1 定向故障注入：RECV_REPLY 用户复制失败可重试且不吞调用
+
+- 新增编译期隔离的 `aista_fault_suite`：`SYS_TEST_FAULT=40`、一次性计数器及 `sys_recv_reply` 在复制到用户前的失败钩子仅在 `--cfg aista_fault_suite` 时编入；普通核心里该编号仍返回 `ERR_NOSYS`，生产路径不包含钩子。`kernel/build-standalone.sh` 仅在 `AISTA_FAULT_SUITE=1` 时为测试内核和 init 打开 cfg。
+- 新增 `kernel/test-fault.sh`（默认独立产物目录 `target/qemu-fault`，不覆盖普通构建）：使用真实 U-mode `replier` 的 arg=4 分支，先武装一次注入，首次 `SYS_RECV_REPLY` 必须返回 `ERR_FAULT`；随后同一端点、槽与缓冲重试，必须看到原请求，成功安装 Reply 并只回复一次，原阻塞 `SYS_CALL` 校验应答内容并返回。该路径验证 kernel 在注入失败点之前没有出队、没有安装半成品 Reply、没有丢唤醒，失败后可完整重试。
+- 验证：`bash kernel/test-fault.sh` rc=0，三个配置均输出专门 marker，`FAULT_SUITE_OK harts=[1 2 4]`，结束计数 `exited=631 faulted=5 killed=9 bad=4`（额外正常退出的 replier）。证据 `docs/evidence/g1/qemu-injected-recv-copy-fault.log`。普通 `bash scripts/regression.sh smoke` 在改动后重新通过 `-smp 1/2/4`，`QEMU_SMOKE_OK harts=[1 2 4]`，证据 `docs/evidence/g1/qemu-smoke-after-fault-suite.log`。
+- 范围：这是一个确定的、可重试路径故障注入，不是全 syscall 每阶段的系统化故障注入；G1 尚未覆盖的任务迁移定向用例与更大范围并发验证仍待完成，不宣称 G1 关闭。

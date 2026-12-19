@@ -1432,6 +1432,24 @@ fn test_sdk_kv_service_and_recovery() {
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 
+#[cfg(aista_fault_suite)]
+fn test_injected_reply_receive_retry() {
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault suite endpoint");
+    let server = load_task(REPLIER_IMG, 4);
+    expect_eq(syscall(SYS_CAP_GRANT, server.1, 0, ep, RIGHT_RECV), 0, "grant fault-suite replier");
+    start_task(server.1, "start fault-injected replier");
+    let mut request = [0x1234u64, 0x5566, 0x7788, 0];
+    let mut answer = [0u64; 4];
+    expect_eq(syscall(SYS_CALL, ep, request.as_mut_ptr() as usize, answer.as_mut_ptr() as usize, 0), 0, "call after injected receive fault");
+    if answer[0] != 0x1235 || answer[1] != 0x5245_504c_594f_4b31 || answer[2] != (0x7788 ^ 0x55aa_55aa_1234_5678) {
+        fail("fault-injected receive retry returned wrong reply");
+    }
+    if wait_status(server.1) != 0 { fail("fault-suite replier status"); }
+    cleanup_task(server.1, server.0);
+    delete_cap(ep, "delete fault-suite endpoint");
+    done("opt-in RECV_REPLY copy fault returns ERR_FAULT, retains queued call and retries once");
+}
+
 fn test_blob_sdk_zero_copy_shared_frame() {
     // Ordinary client owns the frame and maps it; the service receives a
     // derived Frame capability over the endpoint, maps the same physical page
@@ -1679,6 +1697,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();
     test_blob_sdk_zero_copy_shared_frame();
+    #[cfg(aista_fault_suite)]
+    test_injected_reply_receive_retry();
     #[cfg(aista_bench_suite)]
     test_user_benchmark_ipc();
 
