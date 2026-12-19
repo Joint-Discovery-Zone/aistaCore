@@ -294,3 +294,11 @@
 - 新增真实 U-mode `kernel/users/blob_service.rs`、`kernel/users/blob_client.rs`。init 只给客户端 `ALLOC_FRAME` 授权子集、自身 AS 能力、端点发送能力；给服务接收能力与自身 AS 能力。客户端分配并映射帧、写 64 字节模式、发送派生读写帧帧能力并同步调用服务；服务在自己的 AS 映射同一物理页、原地校验、写入 ACK 标记、unmap、关闭派生句柄后回复。客户端只从回复取得校验和，从自己的既有映射读取 ACK/校验数据，随后解除映射并把无别名、无 PTE 的原始帧 donate 回页池。无内核数据拷贝，服务不持有客户端 AS 能力、双方均未获得物理地址。
 - 验证：`bash scripts/regression.sh smoke` rc=0，QEMU `-smp 1/2/4` 全部通过 `QEMU_SMOKE_OK harts=[1 2 4]`，串口含 `aista: blob-sdk-zero-copy-ok`，普通完成计数 `exited=630 faulted=4 killed=6 bad=4`（新增服务/客户端两任务）。证据 `docs/evidence/g5/qemu-shared-memory-sdk-smoke.log`。 `bash scripts/regression.sh stress` rc=0，`-smp 4` 完整回归重复 8 次通过 `AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g5/qemu-shared-memory-sdk-stress.log`。
 - 这是高层 SDK 与真实二地址空间共享的增量：尚未实现变长/大消息自描述零拷贝协议、服务发现、内核对象存储全面改为用户供给、持久驱动服务与服务版本化；G3/G5 其余及 G1/G4/G6/G7 未完成项仍开放。
+
+## 2026-12-19 — G6 增量：只读时基 syscall 与可复现 U-mode 系统调用/RPC 基线
+
+- ABI 增加 `SYS_RDTIME=39`（无参数、无副作用，S-mode 读取同一单调虚拟时基并返回 64 位 ticks），不向 U-mode 开放 `time` CSR；SDK 增加 `time_ticks()` 与 `hart_id()`。这是增量 ABI 扩展，未移除或改变既有调用。
+- 新增 `kernel/users/bench_ipc.rs`：普通 U-mode 客户端与独立 echo 服务只经 SDK 进行测量。4096 次 `SYS_HARTID` 测空陷入/分发/返回；4096 次 signal+wait 测**立即消费**的通知对（不宣称阻塞唤醒）；4096 次无就绪对端 yield 测无竞争让出路径；256 次同步 call/reply 记录每次虚拟 ticks、服务回复 hart、客户端调用前 hart，栈上保存后排序得到 min/median/p95/max/total/吞吐。客户端与服务不手写 ecall，时间采样本身的开销包含在计时区间内。
+- 基准以 `AISTA_BENCH_SUITE=1` 单独编译/运行时启用，不改变普通 smoke/stress 的任务计数。新增 `scripts/bench-ipc.sh` 与 `scripts/regression.sh bench-ipc`：每个 hart 数重复运行 QEMU，要求回归全部通过且出现 `bench-ipc-done`，失败非零退出，输出 QEMU/时基/样本口径与每次原始行。首次运行发现 loader 不映射纯 `.bss` PT_LOAD（客户端写全局采样数组触发 store page fault），基准把 2 KiB 采样环放在用户栈上，不改内核内存布局；这是测量负载的约束记录，不是内核修复。
+- 基线（`docs/evidence/perf/ipc-baseline.md`，3 次 × `-smp 1/2/4`，QEMU 8.2.2，虚拟时基按 10 MHz 换算）：`-smp1/2` 空 syscall 约 702–815 ns/op，`-smp4` 约 1325–1396 ns/op；立即 signal+wait 对 `-smp1/2` 约 4154–4622 ns/op、`-smp4` 约 5762–6229 ns/op。call/reply 的中位数范围：`-smp1` 418–422 ticks、`-smp2` 430–432、`-smp4` 453–456；p95 分别为 528–654、572–620、665–1194；max 分别 1915–3974、1271–7771、2916–7423；对应约 2.17–2.24、2.03–2.20、1.59–2.02 万 calls/s。9 次运行共 2304 次调用中只有 6 次由不同 hart 服务，因此这些数据**不是**纯跨核 IPC 或扩展性结论，随机调度也不足以测量跨核尾延迟。
+- 数据线索：其它 hart 在空闲循环中持续抢全局 `KERNEL_LOCK` 时，即使空 syscall 也变慢约 1.8×，说明全局锁竞争已是可观察瓶颈候选；尚未做锁剖析或任何 G6 优化，不能据此宣称已定位唯一瓶颈或已改善并发。下一步需要可重复的并发 workload/亲和性控制或显式测量跨核切换，再做前后对照；目标硬件与 E3 仍缺失。G1/G3/G4/G5/G7 其余项仍开放。

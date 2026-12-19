@@ -95,6 +95,9 @@ pub const SYS_FRAME_DONATE: usize = 36;
 pub const SYS_MMIO_CREATE: usize = 37;
 /// Map a device-MMIO capability into an address space: a0 AS, a1 MMIO, a2 VA, a3 prot.
 pub const SYS_MMIO_MAP: usize = 38;
+/// Read the monotonic virtual timebase (64-bit ticks). Takes no arguments and
+/// has no side effects; benchmark clients pair it with ordinary syscalls.
+pub const SYS_RDTIME: usize = 39;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

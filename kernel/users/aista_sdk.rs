@@ -235,6 +235,17 @@ impl Receiver {
     }
 }
 
+/// Read the kernel-exposed monotonic virtual timebase. This is a read-only
+/// syscall so unprivileged programs need no direct access to the time CSR.
+pub fn time_ticks() -> u64 {
+    raw(SYS_RDTIME, 0, 0, 0, 0) as u64
+}
+
+/// Return the 0-based physical hart executing this call at the trap.
+pub fn hart_id() -> usize {
+    raw(SYS_HARTID, 0, 0, 0, 0) as usize
+}
+
 pub fn yield_now() -> Result<()> {
     result(raw(SYS_YIELD, 0, 0, 0, 0))
 }

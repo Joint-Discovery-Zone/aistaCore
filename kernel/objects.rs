@@ -2482,6 +2482,7 @@ pub unsafe fn sys_dispatch(
         SYS_RECV_CAPS => sys_recv_caps(cur, a0, a1, a2, a3),
         SYS_MMIO_CREATE => sys_mmio_create(cur, a0, a1, a2),
         SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
+        SYS_RDTIME => crate::memory::read_time() as isize,
         _ => ERR_NOSYS,
     }
 }

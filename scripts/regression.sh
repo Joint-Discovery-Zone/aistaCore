@@ -21,7 +21,8 @@ case "$mode" in
   smoke) smoke ;;
   stress) stress ;;
   bench) bash "$repo/scripts/bench-boot.sh" ;;
+  bench-ipc) bash "$repo/scripts/bench-ipc.sh" ;;
   all) smoke; stress; bash "$repo/scripts/bench-boot.sh" ;;
-  *) echo "usage: $0 {smoke|stress|bench|all}" >&2; exit 2 ;;
+  *) echo "usage: $0 {smoke|stress|bench|bench-ipc|all}" >&2; exit 2 ;;
 esac
 

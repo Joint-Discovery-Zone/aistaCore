@@ -13,7 +13,8 @@ source scripts/aista-env.sh       # 自动发现固定版本工具链与 vendore
 
 bash scripts/regression.sh smoke  # 干净构建 + QEMU -smp 1/2/4 回归，失败非零退出
 bash scripts/regression.sh stress # 多核压力入口
-bash scripts/regression.sh bench  # 可复现测量入口
+bash scripts/regression.sh bench  # 启动墙钟基线
+bash scripts/regression.sh bench-ipc # U-mode 系统调用与同步 RPC 基线
 bash scripts/regression.sh all    # smoke + stress + bench
 ```
 
@@ -31,6 +32,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 - commit `9391dc2`：`scripts/regression.sh smoke` 退出码 0；`-smp 1`、`-smp 2`、`-smp 4` 均在线并真正执行用户任务，末尾 `QEMU_SMOKE_OK harts=[1 2 4]`。完整日志见 `docs/evidence/g0/qemu-smoke.log`。
 - 工具链：rustc 1.85.1 (4eb161250 2025-03-15)，LLVM 19.1.7；Ubuntu LLD 18.1.3；GNU Binutils objcopy 2.42；QEMU 8.2.2；OpenSBI v1.3。
 - 启动到关机的宿主墙钟基线（7 次，`-smp 1`，含 init 验收工作）：min 473 ms / median 490 ms / mean 493 ms / max 539 ms。这是 QEMU 相对趋势，不是目标硬件绝对性能。见 `docs/evidence/perf/boot-baseline.md`。
+- U-mode 系统调用/RPC 微基准（`scripts/bench-ipc.sh`，经只读 `SYS_RDTIME` 读取 QEMU 虚拟时基）：`-smp 1/2/4` 各 3 次，空 `SYS_HARTID` 约 0.70–0.82 us（4 核含空闲核竞争时约 1.33–1.40 us）；同步 call/reply 每次 256 个样本的中位数约 418–456 ticks（约 41.8–45.6 us，按 100 ns/tick 换算），p95 约 528–1194 ticks、max 约 1271–7771 ticks，吞吐约 1.59–2.24 万次/秒。四核时空闲 hart 轮询使空系统调用成本上升，是后续全局锁竞争优化的基线线索；当前调度下 256 次调用仅 0–2 次由不同 hart 服务，尚不能给出纯跨核 IPC 或扩展性结论。原始 9 次运行及分布见 `docs/evidence/perf/ipc-baseline.md`；这些是 QEMU 相对数值，不是目标硬件性能。
 - 历史宿主消息模型 `cargo test --offline --features std --lib`：6 passed。该结果属于 E1 历史语义实验，不计入内核能力。
 
 基线 `-smp 4` 串口会包含故意负例计数 `exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2`：两个故障探针、两个被终止任务和退出码 42 的 child 是验收的一部分；脚本同时要求 `init: all checks passed` 与 `exit task=0 code=0`。

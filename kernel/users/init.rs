@@ -42,6 +42,8 @@ static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_se
 static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
 static BLOB_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_service.bin"));
 static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_client.bin"));
+#[cfg(aista_bench_suite)]
+static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1534,6 +1536,28 @@ fn test_cap_slot_exhaustion_rolls_back() {
     done("capability-slot exhaustion rollback and reuse");
 }
 
+#[cfg(aista_bench_suite)]
+fn test_user_benchmark_ipc() {
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "bench ipc endpoint");
+    let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "bench notify");
+    let (server_as, server) = load_task(BENCH_IPC_IMG, 1);
+    expect_eq(syscall(SYS_CAP_GRANT, server, 0, ep, RIGHT_RECV), 0, "grant benchmark service receive");
+    let client_send = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive benchmark client send");
+    let (client_as, client) = load_task(BENCH_IPC_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, client, 0, client_send, RIGHT_SEND), 0, "grant benchmark client send");
+    expect_eq(syscall(SYS_CAP_GRANT, client, 1, note, RIGHT_NOTIFY | RIGHT_WAIT), 1, "grant benchmark client notification");
+    start_task(server, "benchmark echo service start");
+    start_task(client, "benchmark client start");
+    if wait_status(client) != 0 { fail("benchmark client workflow"); }
+    if wait_status(server) != 0 { fail("benchmark echo service shutdown"); }
+    cleanup_task(server, server_as);
+    cleanup_task(client, client_as);
+    delete_cap(client_send, "delete benchmark client send");
+    delete_cap(note, "delete benchmark notification");
+    delete_cap(ep, "delete benchmark endpoint");
+    log("aista: bench-ipc-done\n");
+}
+
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn service_main(_arg: usize) -> ! {
@@ -1567,6 +1591,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();
     test_blob_sdk_zero_copy_shared_frame();
+    #[cfg(aista_bench_suite)]
+    test_user_benchmark_ipc();
 
     log("init: all checks passed\n");
     exit(0)
