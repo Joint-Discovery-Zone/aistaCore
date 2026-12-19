@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Build aistaCore and its three U-mode images from source. No libstd or libc
-# is linked into any image; only core/compiler_builtins from the included
-# rustc target sysroot are available.
+# Build aistaCore, the minimal initial U-mode image and the acceptance test
+# payloads from source. No libstd or libc is linked into any image; only
+# core/compiler_builtins from the included rustc target sysroot are available.
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${AISTA_BUILD_DIR:-$repo/target/qemu}"
 target=riscv64gc-unknown-none-elf
@@ -35,12 +35,16 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 
 # Test payloads are built before init because init embeds their raw images.
 for service in echo probe child waiter spinner init; do
+  case "$service" in
+    init) src="$repo/kernel/users/init.rs" ;;
+    *) src="$repo/kernel/tests/users/$service.rs" ;;
+  esac
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
     "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
     --extern aista_abi="$out/libaista_abi.rlib" \
     --emit=dep-info="$out/user/$service.d",link -o "$out/user/$service.elf" \
-    "$repo/kernel/users/$service.rs"
+    "$src"
   "$objcopy" -O binary "$out/user/$service.elf" "$out/$service.bin"
 done
 

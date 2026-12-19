@@ -9,15 +9,17 @@
 //! server, heap allocator, TCP/IP stack or POSIX layer.
 //!
 //! SMP: every hart has its own trap stack, sscratch, timer and current-task
-//! slot. A single coarse-grain spinlock serializes kernel state and is released
-//! while U-mode runs. The lock is deliberately conservative: it is a
-//! correctness mechanism for this small kernel, not a performance claim.
+//! slot. A FIFO ticket spinlock (`KERNEL_LOCK`) serializes object and scheduler
+//! state and is released while U-mode runs. Console output uses a separate
+//! `CONSOLE_LOCK`; user log syscalls copy their buffer under `KERNEL_LOCK`,
+//! release it, and emit the line under `CONSOLE_LOCK` only.
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]
 
 mod memory;
 mod objects;
+mod sync;
 
 use aista_abi::*;
 use core::arch::{asm, global_asm};
@@ -26,6 +28,7 @@ use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use memory::*;
 use objects::*;
+use sync::SpinLock;
 
 pub(crate) const MAX_HARTS: usize = 4;
 /// Per-hart kernel trap stack. Must stay in sync with the assembly below.
@@ -38,31 +41,9 @@ const _: () = assert!(MAX_HARTS == 4);
 /// 100_000 ticks is 10 ms. A timer interrupt makes a running U-mode task Ready.
 const TIMER_INTERVAL: u64 = 100_000;
 
-struct SpinLock {
-    locked: AtomicBool,
-}
-impl SpinLock {
-    const fn new() -> Self {
-        Self { locked: AtomicBool::new(false) }
-    }
-    #[inline]
-    fn acquire(&self) {
-        loop {
-            if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return;
-            }
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
-        }
-    }
-    #[inline]
-    fn release(&self) {
-        self.locked.store(false, Ordering::Release);
-    }
-}
-
-static KERNEL_LOCK: SpinLock = SpinLock::new();
+pub(crate) static KERNEL_LOCK: SpinLock = SpinLock::new();
+/// Serializes SBI console output independently of kernel object state.
+static CONSOLE_LOCK: SpinLock = SpinLock::new();
 static BOOT_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BOOT_RELEASE: AtomicBool = AtomicBool::new(false);
 static ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -196,8 +177,8 @@ trap_restore:
     mv sp, a0
     ld t0, 256(sp)
     csrw sepc, t0
-    // Return to U-mode: SIE=0, SPIE=1, SPP=0, SUM=0.
-    li t0, 0x20
+    // Return to U-mode: SIE=0, SPIE=1, SPP=0, SUM=0, UXL=2 (64-bit U-mode).
+    li t0, 0x200000020
     csrw sstatus, t0
     ld t0, 16(sp)
     csrw sscratch, t0
@@ -266,15 +247,17 @@ extern "C" {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    log(b"aista: KERNEL PANIC ");
+    let mut line = LogLine::new();
+    line.push(b"aista: KERNEL PANIC ");
     if let Some(message) = info.message().as_str() {
-        log(message.as_bytes());
+        line.push(message.as_bytes());
     }
     if let Some(location) = info.location() {
-        log(b" at line ");
-        log_dec(location.line() as u64);
+        line.push(b" at line ");
+        line.push_dec(location.line() as u64);
     }
-    log(b"\n");
+    line.push(b"\n");
+    line.emit();
     shutdown();
 }
 
@@ -301,38 +284,78 @@ fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize, arg2: usize) -> is
 fn putchar(c: u8) {
     let _ = sbi_call(1, 0, c as usize, 0, 0);
 }
-fn log(bytes: &[u8]) {
+
+fn console_write(bytes: &[u8]) {
+    CONSOLE_LOCK.acquire();
     for &b in bytes {
         putchar(b);
     }
+    CONSOLE_LOCK.release();
 }
-fn log_dec(mut value: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+
+fn log(bytes: &[u8]) {
+    console_write(bytes);
+}
+
+const LOG_LINE_MAX: usize = 256;
+
+/// Builds a complete kernel log line and emits it under a single console
+/// critical section, so concurrent harts cannot split or interleave lines.
+pub(crate) struct LogLine {
+    buf: [u8; LOG_LINE_MAX],
+    len: usize,
+}
+
+impl LogLine {
+    pub(crate) fn new() -> Self {
+        Self { buf: [0; LOG_LINE_MAX], len: 0 }
     }
-    log(&buf[i..]);
-}
-fn log_hex(value: u64) {
-    log(b"0x");
-    let mut started = false;
-    let mut shift = 60i32;
-    loop {
-        let nibble = ((value >> shift) & 0xf) as u8;
-        if nibble != 0 || started || shift == 0 {
-            started = true;
-            putchar(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 });
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> &mut Self {
+        for &b in bytes {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
         }
-        if shift == 0 {
-            break;
+        self
+    }
+
+    pub(crate) fn push_dec(&mut self, mut value: u64) -> &mut Self {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
         }
-        shift -= 4;
+        self.push(&digits[i..])
+    }
+
+    pub(crate) fn push_hex(&mut self, value: u64) -> &mut Self {
+        self.push(b"0x");
+        let mut started = false;
+        let mut shift = 60i32;
+        loop {
+            let nibble = ((value >> shift) & 0xf) as u8;
+            if nibble != 0 || started || shift == 0 {
+                started = true;
+                let ch = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+                self.push(&[ch]);
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        self
+    }
+
+    pub(crate) fn emit(&self) {
+        console_write(&self.buf[..self.len]);
     }
 }
 fn shutdown() -> ! {
@@ -414,25 +437,27 @@ unsafe fn finish_locked() -> ! {
     } else {
         0
     };
+    let mut line = LogLine::new();
     if blocked > 0 {
-        log(b"AISTA_DEADLOCK blocked=");
-        log_dec(blocked as u64);
-        log(b" status=1\n");
+        line.push(b"AISTA_DEADLOCK blocked=")
+            .push_dec(blocked as u64)
+            .push(b" status=1\n");
     } else {
-        log(b"AISTA_DONE exited=");
-        log_dec(STATS_EXITED as u64);
-        log(b" faulted=");
-        log_dec(STATS_FAULTED as u64);
-        log(b" killed=");
-        log_dec(STATS_KILLED as u64);
-        log(b" bad=");
-        log_dec(STATS_BAD as u64);
-        log(b" harts_used=");
-        log_dec(used as u64);
-        log(b" status=");
-        log_dec(status as u64);
-        log(b"\n");
+        line.push(b"AISTA_DONE exited=")
+            .push_dec(STATS_EXITED as u64)
+            .push(b" faulted=")
+            .push_dec(STATS_FAULTED as u64)
+            .push(b" killed=")
+            .push_dec(STATS_KILLED as u64)
+            .push(b" bad=")
+            .push_dec(STATS_BAD as u64)
+            .push(b" harts_used=")
+            .push_dec(used as u64)
+            .push(b" status=")
+            .push_dec(status as u64)
+            .push(b"\n");
     }
+    line.emit();
     shutdown();
 }
 
@@ -503,6 +528,7 @@ unsafe fn start_hart(hart: usize) -> ! {
         KERNEL_LOCK.release();
         core::hint::spin_loop();
         KERNEL_LOCK.acquire();
+        poll_idle_external_irq_locked(hart);
     }
 }
 
@@ -512,11 +538,13 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
         KERNEL_LOCK.acquire();
         let incoming = *frame;
         if incoming.sstatus & (1 << 8) != 0 {
-            log(b"aista: KERNEL PANIC S-mode exception cause=");
-            log_dec(incoming.scause as u64);
-            log(b" sepc=");
-            log_hex(incoming.sepc as u64);
-            log(b"\n");
+            let mut line = LogLine::new();
+            line.push(b"aista: KERNEL PANIC S-mode exception cause=")
+                .push_dec(incoming.scause as u64)
+                .push(b" sepc=")
+                .push_hex(incoming.sepc as u64)
+                .push(b"\n");
+            line.emit();
             shutdown();
         }
         let cur = HART_CURRENT[hart];
@@ -527,10 +555,12 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
         (*task_ptr(cur)).frame = incoming;
 
         if (*task_ptr(cur)).kill_pending {
-            log(b"aista: kill task=");
-            log_dec(cur as u64);
-            log(b"\n");
+            let mut line = LogLine::new();
+            line.push(b"aista: kill task=").push_dec(cur as u64).push(b"\n");
+            line.emit();
             (*task_ptr(cur)).kill_pending = false;
+            // Do not free the current address space while satp still uses it.
+            switch_address_space(kernel_root());
             finish_task_locked(cur, status_killed(), FinishKind::Killed);
             if HART_CURRENT[hart] == cur {
                 HART_CURRENT[hart] = NO_TASK;
@@ -561,9 +591,11 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
                     handle_external_irq_locked(hart);
                 }
                 _ => {
-                    log(b"aista: unhandled interrupt code=");
-                    log_dec(code as u64);
-                    log(b"\n");
+                    let mut line = LogLine::new();
+                    line.push(b"aista: unhandled interrupt code=")
+                        .push_dec(code as u64)
+                        .push(b"\n");
+                    line.emit();
                 }
             }
         } else if incoming.scause == 8 {
@@ -577,6 +609,22 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
                 incoming.regs[13],
                 incoming.regs[14],
             );
+            // A concurrent SYS_TASK_KILL can set kill_pending while this task is
+            // Running. If this very syscall then parks or yields the task, no
+            // further trap will ever observe the flag, so finish it here.
+            if (*task_ptr(cur)).kill_pending {
+                let state = (*task_ptr(cur)).state;
+                if !matches!(
+                    state,
+                    TaskState::Running | TaskState::Unused | TaskState::Dead
+                ) {
+                    switch_address_space(kernel_root());
+                    finish_task_locked(cur, status_killed(), FinishKind::Killed);
+                    if HART_CURRENT[hart] == cur {
+                        HART_CURRENT[hart] = NO_TASK;
+                    }
+                }
+            }
             let state = (*task_ptr(cur)).state;
             if state != TaskState::Unused && state != TaskState::Dead {
                 let t = &mut *task_ptr(cur);
@@ -589,15 +637,19 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
                 }
             }
         } else {
-            log(b"aista: fault task=");
-            log_dec(cur as u64);
-            log(b" cause=");
-            log_dec(incoming.scause as u64);
-            log(b" stval=");
-            log_hex(incoming.stval as u64);
-            log(b" sepc=");
-            log_hex(incoming.sepc as u64);
-            log(b"\n");
+            let mut line = LogLine::new();
+            line.push(b"aista: fault task=")
+                .push_dec(cur as u64)
+                .push(b" cause=")
+                .push_dec(incoming.scause as u64)
+                .push(b" stval=")
+                .push_hex(incoming.stval as u64)
+                .push(b" sepc=")
+                .push_hex(incoming.sepc as u64)
+                .push(b"\n");
+            line.emit();
+            // Do not free the current address space while satp still uses it.
+            switch_address_space(kernel_root());
             finish_task_locked(cur, status_fault(incoming.scause), FinishKind::Faulted);
             if HART_CURRENT[hart] == cur {
                 HART_CURRENT[hart] = NO_TASK;
@@ -632,6 +684,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
             KERNEL_LOCK.release();
             core::hint::spin_loop();
             KERNEL_LOCK.acquire();
+            poll_idle_external_irq_locked(hart);
         }
     }
 }
@@ -683,9 +736,9 @@ pub extern "C" fn kmain(boot_hart: usize) -> ! {
             core::hint::spin_loop();
         }
         let online = ONLINE_COUNT.load(Ordering::Acquire);
-        log(b"aista: harts online=");
-        log_dec(online as u64);
-        log(b"\n");
+        let mut line = LogLine::new();
+        line.push(b"aista: harts online=").push_dec(online as u64).push(b"\n");
+        line.emit();
         HART_USED[boot_hart] = true;
         arm_timer();
         switch_address_space(root);

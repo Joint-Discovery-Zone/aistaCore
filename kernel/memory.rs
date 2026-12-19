@@ -33,8 +33,12 @@ static mut ARENA: Arena = Arena([0; ARENA_PAGES * PAGE_SIZE]);
 
 pub static mut PAGE_USED: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_IS_FRAME: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
-pub static mut PAGE_REFS: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
+pub static mut PAGE_REFS: [u32; ARENA_PAGES] = [0; ARENA_PAGES];
+pub static mut PAGE_EXEC_MAPS: [u32; ARENA_PAGES] = [0; ARENA_PAGES];
 pub static mut PAGE_GEN: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
+/// Upper bound on references to one frame; far above the maximum number of
+/// leaf mappings the 512-page page-table arena can create.
+pub const MAX_FRAME_REFS: u32 = 1 << 20;
 
 /// Kernel-only idle page table. It is never freed and has no user mappings.
 #[repr(C, align(4096))]
@@ -79,6 +83,7 @@ pub fn alloc_raw_page() -> Option<usize> {
                 PAGE_USED[i] = true;
                 PAGE_IS_FRAME[i] = false;
                 PAGE_REFS[i] = 0;
+                PAGE_EXEC_MAPS[i] = 0;
                 PAGE_GEN[i] = next_generation(PAGE_GEN[i]);
                 zero_page(i);
                 return Some(i);
@@ -96,6 +101,7 @@ pub fn raw_free(ppn: usize) {
         }
         PAGE_USED[ppn] = false;
         PAGE_REFS[ppn] = 0;
+        PAGE_EXEC_MAPS[ppn] = 0;
     }
 }
 
@@ -107,6 +113,7 @@ pub fn alloc_frame_page() -> Option<usize> {
                 PAGE_USED[i] = true;
                 PAGE_IS_FRAME[i] = true;
                 PAGE_REFS[i] = 1;
+                PAGE_EXEC_MAPS[i] = 0;
                 PAGE_GEN[i] = next_generation(PAGE_GEN[i]);
                 zero_page(i);
                 return Some(i);
@@ -116,12 +123,16 @@ pub fn alloc_frame_page() -> Option<usize> {
     None
 }
 
-pub fn frame_ref_inc(ppn: usize) {
+pub fn frame_ref_inc(ppn: usize) -> bool {
     unsafe {
         if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn] {
-            panic!("frame_ref_inc: bad frame");
+            return false;
         }
-        PAGE_REFS[ppn] = PAGE_REFS[ppn].checked_add(1).expect("frame refs overflow");
+        if PAGE_REFS[ppn] >= MAX_FRAME_REFS {
+            return false;
+        }
+        PAGE_REFS[ppn] += 1;
+        true
     }
 }
 
@@ -135,8 +146,31 @@ pub fn frame_ref_dec(ppn: usize) {
         if PAGE_REFS[ppn] == 0 {
             PAGE_USED[ppn] = false;
             PAGE_IS_FRAME[ppn] = false;
+            PAGE_EXEC_MAPS[ppn] = 0;
         }
     }
+}
+
+/// Track executable mappings of a frame so it cannot be written while mapped
+/// executable (enforces W^X at the mapping/write boundary).
+pub fn frame_exec_map_inc(ppn: usize) {
+    unsafe {
+        if ppn < ARENA_PAGES && PAGE_USED[ppn] && PAGE_IS_FRAME[ppn] {
+            PAGE_EXEC_MAPS[ppn] = PAGE_EXEC_MAPS[ppn].saturating_add(1);
+        }
+    }
+}
+
+pub fn frame_exec_map_dec(ppn: usize) {
+    unsafe {
+        if ppn < ARENA_PAGES && PAGE_EXEC_MAPS[ppn] > 0 {
+            PAGE_EXEC_MAPS[ppn] -= 1;
+        }
+    }
+}
+
+pub fn frame_exec_mapped(ppn: usize) -> bool {
+    unsafe { ppn < ARENA_PAGES && PAGE_EXEC_MAPS[ppn] > 0 }
 }
 
 pub fn read_pte(table: usize, index: usize) -> u64 {
@@ -165,7 +199,8 @@ pub fn create_user_root() -> Option<usize> {
 }
 
 /// Translate a user protection bit set into leaf PTE flags.
-/// W^X is not enforced by hardware; callers may choose R|W|X.
+/// W^X is enforced in software: a mapping cannot be writable and executable
+/// at the same time.
 pub fn user_pte_flags(prot: usize) -> Option<u64> {
     let allowed = PROT_READ | PROT_WRITE | PROT_EXEC;
     if prot == 0 || prot & !allowed != 0 {
@@ -173,6 +208,9 @@ pub fn user_pte_flags(prot: usize) -> Option<u64> {
     }
     if prot & PROT_WRITE != 0 && prot & PROT_READ == 0 {
         return None; // RISC-V reserved encoding: W=1,R=0
+    }
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return None; // W^X
     }
     let mut f = PTE_V | PTE_U | PTE_A | PTE_D;
     if prot & PROT_READ != 0 {
@@ -272,16 +310,48 @@ fn find_leaf(root: usize, va: usize) -> Option<(usize, usize, u64)> {
 }
 
 /// Remove one user mapping and return the mapped physical address and PTE.
+/// Page-table pages left empty by the removal are returned to the arena, so
+/// repeated map/unmap churn cannot leak the page-table pool.
 pub fn unmap_user(root: usize, va: usize) -> Option<(usize, u64)> {
-    if va & (PAGE_SIZE - 1) != 0 {
+    if va & (PAGE_SIZE - 1) != 0 || va >> 38 != 0 {
         return None;
     }
-    let (table, idx, leaf) = find_leaf(root, va)?;
-    if leaf & PTE_U == 0 {
+    let vpn2 = (va >> 30) & 0x1ff;
+    let vpn1 = (va >> 21) & 0x1ff;
+    let vpn0 = (va >> 12) & 0x1ff;
+    let e2 = read_pte(root, vpn2);
+    if e2 & PTE_V == 0 || is_leaf(e2) {
         return None;
     }
-    write_pte(table, idx, 0);
+    let l1 = pte_pa(e2);
+    let e1 = read_pte(l1, vpn1);
+    if e1 & PTE_V == 0 || is_leaf(e1) {
+        return None;
+    }
+    let l0 = pte_pa(e1);
+    let leaf = read_pte(l0, vpn0);
+    if leaf & PTE_V == 0 || !is_leaf(leaf) || leaf & PTE_U == 0 {
+        return None;
+    }
+    write_pte(l0, vpn0, 0);
+    if table_is_empty(l0) {
+        write_pte(l1, vpn1, 0);
+        raw_free(page_index(l0));
+        if table_is_empty(l1) {
+            write_pte(root, vpn2, 0);
+            raw_free(page_index(l1));
+        }
+    }
     Some((pte_pa(leaf), leaf))
+}
+
+fn table_is_empty(table: usize) -> bool {
+    for i in 0..512 {
+        if read_pte(table, i) & PTE_V != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Read a user leaf without changing it.
@@ -342,6 +412,9 @@ pub fn destroy_address_space(root: usize) {
                         panic!("destroy_as: dangling leaf");
                     }
                     if PAGE_IS_FRAME[ppn] {
+                        if leaf & PTE_X != 0 {
+                            frame_exec_map_dec(ppn);
+                        }
                         frame_ref_dec(ppn);
                     } else {
                         raw_free(ppn);
@@ -383,25 +456,42 @@ pub fn translate_user_exec(root: usize, va: usize) -> Option<usize> {
     Some(pte_pa(leaf) + (va & (PAGE_SIZE - 1)))
 }
 
+/// Check a user range by validating one byte per page. Every byte of a page
+/// shares one leaf PTE, so this is equivalent to a per-byte walk while keeping
+/// the syscall's time under `KERNEL_LOCK` independent of the copy length.
 pub fn user_range_ok(root: usize, ptr: usize, len: usize, write: bool) -> bool {
     if ptr.checked_add(len).is_none() {
         return false;
     }
-    for i in 0..len {
-        if translate_user(root, ptr + i, write).is_none() {
+    let mut off = 0usize;
+    while off < len {
+        let va = ptr + off;
+        if translate_user(root, va, write).is_none() {
             return false;
         }
+        off += PAGE_SIZE - (va & (PAGE_SIZE - 1));
     }
     true
+}
+
+/// Bytes of `len` that still fit in the page containing `va`.
+pub fn page_run(va: usize, len: usize) -> usize {
+    core::cmp::min(PAGE_SIZE - (va & (PAGE_SIZE - 1)), len)
 }
 
 pub fn copy_from_user(root: usize, ptr: usize, out: &mut [u8]) -> Result<(), ()> {
     if !user_range_ok(root, ptr, out.len(), false) {
         return Err(());
     }
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pa = translate_user(root, ptr + i, false).ok_or(())?;
-        *slot = unsafe { read_volatile(pa as *const u8) };
+    let mut off = 0usize;
+    while off < out.len() {
+        let va = ptr + off;
+        let pa = translate_user(root, va, false).ok_or(())?;
+        let n = page_run(va, out.len() - off);
+        for i in 0..n {
+            out[off + i] = unsafe { read_volatile((pa + i) as *const u8) };
+        }
+        off += n;
     }
     Ok(())
 }
@@ -410,9 +500,15 @@ pub fn copy_to_user(root: usize, ptr: usize, data: &[u8]) -> Result<(), ()> {
     if !user_range_ok(root, ptr, data.len(), true) {
         return Err(());
     }
-    for (i, &byte) in data.iter().enumerate() {
-        let pa = translate_user(root, ptr + i, true).ok_or(())?;
-        unsafe { write_volatile(pa as *mut u8, byte) };
+    let mut off = 0usize;
+    while off < data.len() {
+        let va = ptr + off;
+        let pa = translate_user(root, va, true).ok_or(())?;
+        let n = page_run(va, data.len() - off);
+        for i in 0..n {
+            unsafe { write_volatile((pa + i) as *mut u8, data[off + i]) };
+        }
+        off += n;
     }
     fence_rw();
     Ok(())

@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 
-#[path = "../user_common.rs"]
+#[path = "../../user_common.rs"]
 mod common;
 
 use aista_abi::*;

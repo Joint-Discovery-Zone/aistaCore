@@ -5,11 +5,11 @@
 #![no_std]
 #![no_main]
 
-#[path = "../user_common.rs"]
+#[path = "../../user_common.rs"]
 mod common;
 
 use aista_abi::*;
-use common::{exit, log, log_dec, syscall};
+use common::{exit, log, log_line, syscall};
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -46,9 +46,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
         }
         if !logged {
             let hart = syscall(SYS_HARTID, 0, 0, 0, 0);
-            log("echo: first reply sent on hart ");
-            log_dec(hart as usize);
-            log("\n");
+            log_line("echo: first reply sent on hart ", hart as usize, "\n");
             logged = true;
         }
     }

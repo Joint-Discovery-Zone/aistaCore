@@ -5,11 +5,11 @@
 #![no_std]
 #![no_main]
 
-#[path = "../user_common.rs"]
+#[path = "../../user_common.rs"]
 mod common;
 
 use aista_abi::*;
-use common::{exit, log, log_dec, syscall};
+use common::{exit, log, log_line, syscall};
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -35,9 +35,7 @@ pub extern "C" fn service_main(arg: usize) -> ! {
         log("waiter: wait failed\n");
         exit(2);
     }
-    log("waiter: woken word=");
-    log_dec(word as usize);
-    log("\n");
+    log_line("waiter: woken word=", word as usize, "\n");
     if arg == 1 {
         let rc = syscall(SYS_NOTIFY_WAIT, 0, &mut word as *mut u64 as usize, 0, 0);
         if rc != ERR_BADF {

@@ -3,10 +3,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../user_common.rs"]
+#[path = "../../user_common.rs"]
 mod common;
 
-use common::{exit, log, log_dec};
+use common::{exit, log, log_line};
 use core::arch::asm;
 use core::panic::PanicInfo;
 
@@ -33,12 +33,8 @@ fn busy(iterations: usize) {
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn service_main(arg: usize) -> ! {
-    log("spinner: start arg=");
-    log_dec(arg);
-    log("\n");
+    log_line("spinner: start arg=", arg, "\n");
     busy(arg);
-    log("spinner: done arg=");
-    log_dec(arg);
-    log("\n");
+    log_line("spinner: done arg=", arg, "\n");
     exit(0)
 }

@@ -1,6 +1,7 @@
 //! Common user-mode startup and syscall gateway.
 //! Included as a module by each user image. The kernel sets sp and a0 before
 //! `sret`; this image never links libstd, libc, or kernel symbols.
+#![allow(dead_code)]
 use core::arch::{asm, global_asm};
 use aista_abi::*;
 
@@ -51,6 +52,68 @@ pub fn syscall5(
 /// Copy a borrowed byte string into the kernel log. No trailing NUL is needed.
 pub fn log(text: &str) {
     let _ = syscall(SYS_LOG, text.as_ptr() as usize, text.len(), 0, 0);
+}
+
+const LOG_LINE_MAX: usize = 192;
+
+/// Builds one log line in user memory so it reaches the kernel as a single
+/// syscall; interleaved output from other harts can only land between lines.
+pub struct LogLine {
+    buf: [u8; LOG_LINE_MAX],
+    len: usize,
+}
+
+impl LogLine {
+    pub fn new() -> Self {
+        Self { buf: [0; LOG_LINE_MAX], len: 0 }
+    }
+
+    pub fn push(&mut self, text: &str) -> &mut Self {
+        for &b in text.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    pub fn push_dec(&mut self, mut value: usize) -> &mut Self {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        while i < digits.len() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = digits[i];
+                self.len += 1;
+            }
+            i += 1;
+        }
+        self
+    }
+
+    pub fn emit(&self) {
+        let _ = syscall(SYS_LOG, self.buf.as_ptr() as usize, self.len, 0, 0);
+    }
+}
+
+pub fn log_line(prefix: &str, value: usize, suffix: &str) {
+    let mut line = LogLine::new();
+    line.push(prefix).push_dec(value).push(suffix);
+    line.emit();
+}
+
+pub fn log_parts(a: &str, b: &str, c: &str) {
+    let mut line = LogLine::new();
+    line.push(a).push(b).push(c);
+    line.emit();
 }
 
 /// Append an unsigned decimal number to the kernel log.
