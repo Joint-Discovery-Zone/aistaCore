@@ -32,6 +32,7 @@ static CALLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/caller.bi
 static CAP_RECEIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_receiver.bin"));
 static SHARED_FRAME_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/shared_frame.bin"));
 static TLB_TOUCHER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/tlb_toucher.bin"));
+static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/frame_sharer.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -939,6 +940,44 @@ fn test_targeted_stale_tlb() {
     done("targeted stale-TLB write downgrade and unmap fault on actively running tasks");
 }
 
+fn test_shared_frame_independent_spaces() {
+    let f = frame_alloc();
+    let observer = load_task(FRAME_SHARER_IMG, 1);
+    let writer = load_task(FRAME_SHARER_IMG, 0);
+    for (pair, what) in [(observer, "observer"), (writer, "writer")] {
+        expect_eq(syscall(SYS_CAP_GRANT, pair.1, 1, pair.0, RIGHT_MAP), 1, what);
+        expect_eq(syscall(SYS_CAP_GRANT, pair.1, 2, f, RIGHT_READ | RIGHT_WRITE), 2, what);
+    }
+    let og = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "observer gate");
+    let wg = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "writer gate");
+    expect_eq(syscall(SYS_CAP_GRANT, observer.1, 3, og, RIGHT_NOTIFY), 3, "observer gate grant");
+    expect_eq(syscall(SYS_CAP_GRANT, writer.1, 3, wg, RIGHT_NOTIFY), 3, "writer gate grant");
+    // Observer is scheduled first and waits for MAGIC1. Writer then starts in
+    // a different address space and publishes MAGIC1 through the shared PTE.
+    start_task(observer.1, "start independent-AS observer");
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT, og, &mut word as *mut u64 as usize, 1, 0), 0, "observer ready");
+    if word != 1 { fail("independent-AS observer ready bit"); }
+    start_task(writer.1, "start independent-AS writer");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, wg, &mut word as *mut u64 as usize, 1, 0), 0, "writer ready");
+    if word != 1 { fail("independent-AS writer ready bit"); }
+    // MAGIC2 acknowledged here is produced by the writer only after it reads
+    // the observer's store through its own independent page table.
+    expect_eq(syscall(SYS_NOTIFY_WAIT, wg, &mut word as *mut u64 as usize, 2, 0), 0, "writer observed observer store");
+    if word != 2 { fail("independent-AS writer acknowledgement bit"); }
+    expect_eq(syscall(SYS_NOTIFY_WAIT, og, &mut word as *mut u64 as usize, 2, 0), 0, "observer store completed");
+    if word != 2 { fail("independent-AS observer acknowledgement bit"); }
+    if wait_status(observer.1) != 0 { fail("independent-AS observer did not exit cleanly"); }
+    expect_eq(syscall(SYS_TASK_KILL, writer.1, 0, 0, 0), 0, "stop independent-AS writer");
+    if wait_status(writer.1) >> STATUS_KIND_SHIFT != STATUS_KILLED { fail("independent-AS writer was not killed"); }
+    cleanup_task(observer.1, observer.0);
+    cleanup_task(writer.1, writer.0);
+    delete_cap(og, "delete observer gate");
+    delete_cap(wg, "delete writer gate");
+    delete_cap(f, "delete independent-AS shared frame");
+    done("independent address spaces share one frame with cross-hart stores observed by both tasks");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1047,6 +1086,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_message_capability_transfer();
     test_shared_frame_zero_copy();
     test_targeted_stale_tlb();
+    test_shared_frame_independent_spaces();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");
