@@ -211,3 +211,9 @@
   `docs/evidence/g1/qemu-stress.log`。
 - 这是对现有并发修复与新增功能的压力回归证据；仍不替代针对性 AS 销毁/撤销/共享写负例、确定性
   故障注入或全 syscall 逐项审计，因此 G1 相关任务仍保持未完成。
+
+## 2026-12-19 — G3 负例：PTE 持有引用时拒绝帧捐赠
+
+- 扩展用户 `test_frame_donation_and_reuse`：删除能力别名后创建空地址空间并把唯一帧句柄映射到 `VA_DATA3`；此时仅一个能力句柄，但 PTE 也持有帧引用。`SYS_FRAME_DONATE` 必须返回 `ERR_BUSY`，捐赠失败后原句柄仍可 `SYS_FRAME_WRITE`；随后成功解映射、释放空 AS、再捐赠成功且旧句柄失效，之后仍执行 32 轮回收复用。
+- 该负例覆盖“能力别名不是唯一引用”的盲点，验证映射生命周期与捐赠转移在失败时原子回滚。
+- `bash scripts/regression.sh smoke`：QEMU `-smp 1/2/4` 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`；计数 `exited=618 faulted=4 killed=4 bad=3`。证据 `docs/evidence/g3/qemu-smoke-frame-donation-pin.log`。

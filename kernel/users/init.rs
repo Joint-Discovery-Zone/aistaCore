@@ -1013,6 +1013,14 @@ fn test_frame_donation_and_reuse() {
     expect_eq(syscall(SYS_FRAME_DONATE, f, 0, 0, 0), ERR_BUSY, "reject donation while alias exists");
     expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "failed donation preserves handle");
     delete_cap(alias, "delete donate alias");
+    // A live PTE also owns a reference. Donation must fail while an AS maps
+    // the frame, even though only one capability handle now names it.
+    let as_h = must(syscall(SYS_AS_CREATE, AUTH, 0, 0, 0), "create AS for donation guard");
+    expect_eq(syscall(SYS_MAP, as_h, f, VA_DATA3, PROT_READ), 0, "map frame before donation guard");
+    expect_eq(syscall(SYS_FRAME_DONATE, f, 0, 0, 0), ERR_BUSY, "reject donation while PTE pins frame");
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "mapped frame remains owned after failed donate");
+    expect_eq(syscall(SYS_UNMAP, as_h, VA_DATA3, 0, 0), 0, "unmap before donation");
+    delete_cap(as_h, "delete empty AS after unmap");
     expect_eq(syscall(SYS_FRAME_DONATE, f, 0, 0, 0), 0, "donate sole frame handle");
     expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), ERR_BADF, "donated handle must be invalid");
     // Its slot is already empty; deleting again would be BADF by contract.
@@ -1025,7 +1033,7 @@ fn test_frame_donation_and_reuse() {
         expect_eq(syscall(SYS_FRAME_DONATE, fresh, 0, 0, 0), 0, "re-donate frame");
         // Re-donation already cleared the slot; the next alloc reuses it.
     }
-    done("user frame donation transfers sole ownership, rejects aliases and feeds reusable frame bank");
+    done("user frame donation rejects alias and live-PTE pins, transfers sole ownership and feeds reusable bank");
 }
 
 fn test_invalid_syscall_matrix() {

@@ -59,7 +59,7 @@ for harts in $smp_list; do
     "init: targeted stale-TLB write downgrade and unmap fault on actively running tasks passed" \
     "init: independent address spaces share one frame with cross-hart stores observed by both tasks passed" \
     "init: task wait cycle rejected with ERR_BUSY and first waiter wakes with normal exit status passed" \
-    "init: user frame donation transfers sole ownership, rejects aliases and feeds reusable frame bank passed" \
+    "init: user frame donation rejects alias and live-PTE pins, transfers sole ownership and feeds reusable bank passed" \
     "init: cross-task revoke passed" \
     "init: memory, frames and task lifecycle reclaim passed" \
     "init: irq delegation bookkeeping passed" \
