@@ -54,4 +54,8 @@ missing = sorted(set(abi) - implemented)
 if missing:
     fail(f"sys_dispatch 未分派: {missing}")
 
-print(f"ABI_CHECK_OK syscalls={len(abi)} numbers={min(abi.values())}..{max(abi.values())} dispatch={len(implemented)} errors=not-checked")
+errors_abi = {name: int(value) for name, value in re.findall(r"pub const (ERR_[A-Z0-9_]+)\s*:\s*isize\s*=\s*(-?\d+)\s*;", abi_src)}
+errors_doc = {name: int(value) for name, value in re.findall(r"^\|\s*(ERR_[A-Z0-9_]+)\s*\|\s*(-?\d+)\s*\|", section, re.M)}
+if not errors_abi or errors_abi != errors_doc:
+    fail(f"错误码与文档 §4.1 不一致: abi={errors_abi}, doc={errors_doc}")
+print(f"ABI_CHECK_OK syscalls={len(abi)} numbers={min(abi.values())}..{max(abi.values())} dispatch={len(implemented)} errors={len(errors_abi)}")
