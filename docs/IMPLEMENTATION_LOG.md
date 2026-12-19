@@ -358,3 +358,9 @@
 - 将本地已提交仓库克隆到全新 `/tmp/aista-clean-r28`（HEAD `11558010b99c808a013e148c4aec1d6350937999`，不复制工作树产物），在该目录执行 `bash scripts/regression.sh all`，退出码 0。
 - 观察：smoke `-smp 1/2/4` 均 `QEMU_SMOKE_OK harts=[1 2 4]`，三配置结束计数均 `630/5/9/4`（含故意负例）；stress 四核 8/8 `AISTA_STRESS_OK runs=8 harts=4`；boot benchmark 记录 7 个墙钟样本 698/688/681/688/692/679/681 ms（含完整 init 工作，仅宿主墙钟趋势），基准脚本改写的是临时克隆内生成文件，未回写基线报告。
 - 证据 `docs/evidence/g7/clean-clone-regression-1155801.md` 与压缩原始日志 `clean-clone-regression-1155801.log.gz`。这是中途提交的独立复跑证据，不把 G7 标为通过：UART RX/fault/migrate 不在 `all` 内，且 E3/性能优化/更广并发与最终签收仍缺。
+
+## 2026-12-19 — G7 中途独立干净检出：故障/UART RX/迁移/IPC 基准（0b987da）
+
+- 从本地已提交仓库重新克隆到 `/tmp/aista-clean-r29`，HEAD `0b987da`，不复制工作树或产物；逐项执行 `kernel/test-fault.sh`、`kernel/test-uart-rx.sh`、`kernel/test-migrate.sh`、`scripts/bench-ipc.sh`，退出码全为 0。
+- 实测：故障注入 `FAULT_SUITE_OK harts=[1 2 4]`；真实串口 RX `UART_RX_SUITE_OK harts=[1 2 4]`（三配置 payload=`uart-rx:ping\n`，delegated_irq=10）；协作式迁移 `MIGRATE_SUITE_OK harts=[4]`；IPC 基准 `BENCH_IPC_OK harts=[1 2 4] runs=3`（一次干净克隆实跑的基线；不是性能改进）。原始 stdout gz 与摘要已提交到 `docs/evidence/g7/clean-clone-{fault,uart,migrate,ipc}-0b987da.log.gz` / `clean-clone-independent-suites-0b987da.md`。
+- 这些套件不在 `regression.sh all` 内，本次是中途验证补齐，不将 G1/G6/G7 标为通过；仍缺 E3、全路径失败/随机并发与有数据支撑且合入的优化。
