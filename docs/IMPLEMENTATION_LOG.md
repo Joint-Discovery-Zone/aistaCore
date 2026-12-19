@@ -352,3 +352,9 @@
 - 当前调度器无亲和性或显式迁移 syscall；新增 `kernel/users/migrator.rs` 协作式探针：循环 `SYS_HARTID` 与 `SYS_YIELD`，退出状态为实际执行过的物理 hart 位图。仅 `AISTA_MIGRATE_SUITE=1` 时 init 调用 `test_cooperative_task_migration`：启动四个各 yield 20,000 次的独立任务，汇总退出位图，要求覆盖四个物理 hart 且至少两个任务跨 hart。
 - `kernel/test-migrate.sh` 默认 `-smp 4` 构建到独立 `target/qemu-migrate`，断言目标 init 语句、all checks passed、AISTA_DONE。普通 smoke 计数未变：`exited=630 faulted=5 killed=9 bad=4`。首版要求每个任务都跨 hart 的断言真实失败（位图为 12、12、2、11），因此没有美化；最终断言只发布可重复观测的聚合性质：同一条件下连续 5 次通过，`MIGRATE_SUITE_OK harts=[4 4 4 4 4]`。证据串口 `docs/evidence/g1/qemu-cooperative-migration-smp4.log`（末次运行，位图为 7、13、2、5），普通回归 `docs/evidence/g1/qemu-smoke-after-migrate-suite.log`（1/2/4 通过）。
 - 这是自然调度下实际发生迁入的 E2 观测，不是强制迁移功能、优先级/负载策略或“迁移与危险回收并发”的定向证明；G1 仍不关闭。
+
+## 2026-12-19 — G7 中途独立干净检出全量回归（1155801）
+
+- 将本地已提交仓库克隆到全新 `/tmp/aista-clean-r28`（HEAD `11558010b99c808a013e148c4aec1d6350937999`，不复制工作树产物），在该目录执行 `bash scripts/regression.sh all`，退出码 0。
+- 观察：smoke `-smp 1/2/4` 均 `QEMU_SMOKE_OK harts=[1 2 4]`，三配置结束计数均 `630/5/9/4`（含故意负例）；stress 四核 8/8 `AISTA_STRESS_OK runs=8 harts=4`；boot benchmark 记录 7 个墙钟样本 698/688/681/688/692/679/681 ms（含完整 init 工作，仅宿主墙钟趋势），基准脚本改写的是临时克隆内生成文件，未回写基线报告。
+- 证据 `docs/evidence/g7/clean-clone-regression-1155801.md` 与压缩原始日志 `clean-clone-regression-1155801.log.gz`。这是中途提交的独立复跑证据，不把 G7 标为通过：UART RX/fault/migrate 不在 `all` 内，且 E3/性能优化/更广并发与最终签收仍缺。
