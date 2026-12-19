@@ -56,6 +56,7 @@ for harts in $smp_list; do
     "init: call, one-shot reply, forged/replayed reply, server death and caller cancel, 3 rounds passed" \
     "init: capability transfer move, atomic receive failures, rollback and discard passed" \
     "init: shared frame zero-copy aliases, read-only downgrade, unmap/remap and lifetime passed" \
+    "init: targeted stale-TLB write downgrade and unmap fault on actively running tasks passed" \
     "init: cross-task revoke passed" \
     "init: memory, frames and task lifecycle reclaim passed" \
     "init: irq delegation bookkeeping passed" \
@@ -64,7 +65,7 @@ for harts in $smp_list; do
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "AISTA_DONE exited=615 faulted=2 killed=3 bad=1 harts_used="
+    "AISTA_DONE exited=615 faulted=4 killed=3 bad=1 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -81,7 +82,7 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=615 faulted=2 killed=3 bad=1 harts_used="
+  prefix="AISTA_DONE exited=615 faulted=4 killed=3 bad=1 harts_used="
   case "$done_line" in
     "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;

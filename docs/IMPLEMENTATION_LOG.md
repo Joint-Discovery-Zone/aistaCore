@@ -128,3 +128,20 @@
 - G3 仍未完成：帧与页表/对象仍需静态 ARENA，尚无用户捐赠页/内核对象存储与完整会计；共享仍仅
   单地址空间两别名+能力授予，尚无独立地址空间共享、MMIO 能力、缺页固定/钉住接口；大消息没有
   共享缓冲描述符数据面。下一步从把 CAP_RECEIVER 的双能力接收槽断言和用户供给帧接口开始。
+
+## 2026-12-19 — G1 增量：活动任务上的定向陈旧 TLB 负例
+
+- 新增 `kernel/users/tlb_toucher.rs`：用户入口在 `VA_SHARED=0x50000000` 上持续写或读，开始前用通知
+  位 1 报到；参数 0 为写循环、1 为读循环。它不是内核替代检查：若映射未及时失效，硬件让任务继续
+  写已降权页或继续读已解除页，内核将收不到预期保护/页故障。
+- `init::test_targeted_stale_tlb` 建立独立地址空间与帧，将帧映射进该空间并交给 toucher：
+  1. 写 toucher 运行后，init 对**另一个正在运行的任务**的 VA 执行 PROTECT→READ_ONLY；必须收到该
+     任务的 S-mode protection fault（wait kind=1），不能只检查调用是否返回。之后清理故障任务。
+  2. 新帧/新任务映射 RW，读 toucher 运行后 UNMAP 该 VA；必须收到 load page fault（kind=1）。
+  3. 两种负例分别验证降权后的陈旧写与解除后的陈旧读；任务由调度器在真实时间片切换中运行。
+- QEMU `-smp 1/2/4` 全部通过（`QEMU_SMOKE_OK harts=[1 2 4]`，日志见
+  `docs/evidence/g1/qemu-smoke-targeted-stale-tlb.log`）。`-smp 2` 时写/读 toucher 分别在 hart0/
+  hart1；`-smp 4` 时分别在 hart0/hart3，其中读+UNMAP 是实际跨 hart 定向刷新。故意故障数从
+  `faulted=2` 增至 `faulted=4`，其余结束计数不变，预期行和前缀均由测试脚本严格匹配。
+- 这是 G1 并发证据增量，**不表示全部负向/审计完成**：还需要 AS 销毁/活动任务迁移、撤销与共享写
+  的定向负例，可重复的故障注入/确定性调度窗口，以及全 syscall 契约审计与随机压力。

@@ -31,6 +31,7 @@ static REPLIER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/replier.
 static CALLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/caller.bin"));
 static CAP_RECEIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_receiver.bin"));
 static SHARED_FRAME_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/shared_frame.bin"));
+static TLB_TOUCHER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/tlb_toucher.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -893,6 +894,51 @@ fn test_shared_frame_zero_copy() {
     done("shared frame zero-copy aliases, read-only downgrade, unmap/remap and lifetime");
 }
 
+fn test_targeted_stale_tlb() {
+    const VA_TOUCH: usize = 0x5000_0000;
+    // Case 1: remote hart holds a writable translation, init downgrades the
+    // PTE to read-only. The very next user store must fault instead of using
+    // a stale writable TLB entry.
+    let f = frame_alloc();
+    let pair = load_task(TLB_TOUCHER_IMG, 0);
+    map_page(pair.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map toucher write");
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb protect gate");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 0, gate, RIGHT_NOTIFY), 0, "grant tlb protect gate");
+    start_task(pair.1, "start tlb write toucher");
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait tlb write ready");
+    if word != 1 { fail("tlb write ready bit"); }
+    expect_eq(syscall(SYS_PROTECT, pair.0, VA_TOUCH, PROT_READ, 0), 0, "downgrade actively used remote mapping");
+    let st = wait_status(pair.1);
+    if st >> STATUS_KIND_SHIFT != 1 {
+        fail("store after remote protect downgrade did not fault");
+    }
+    cleanup_task(pair.1, pair.0);
+    delete_cap(gate, "delete tlb protect gate");
+    delete_cap(f, "delete tlb protect frame");
+
+    // Case 2: remote hart continuously reads a valid mapping. After init
+    // unmaps it and retires the shootdown, the next load must fault before
+    // the frame capability is released back to the allocator.
+    let f = frame_alloc();
+    let pair = load_task(TLB_TOUCHER_IMG, 1);
+    map_page(pair.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map toucher read");
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb unmap gate");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 0, gate, RIGHT_NOTIFY), 0, "grant tlb unmap gate");
+    start_task(pair.1, "start tlb read toucher");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait tlb read ready");
+    if word != 1 { fail("tlb read ready bit"); }
+    expect_eq(syscall(SYS_UNMAP, pair.0, VA_TOUCH, 0, 0), 0, "unmap actively used remote mapping");
+    let st = wait_status(pair.1);
+    if st >> STATUS_KIND_SHIFT != 1 {
+        fail("load after remote unmap did not fault");
+    }
+    cleanup_task(pair.1, pair.0);
+    delete_cap(gate, "delete tlb unmap gate");
+    delete_cap(f, "delete tlb unmap frame");
+    done("targeted stale-TLB write downgrade and unmap fault on actively running tasks");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1000,6 +1046,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_call_and_one_shot_reply();
     test_message_capability_transfer();
     test_shared_frame_zero_copy();
+    test_targeted_stale_tlb();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");
