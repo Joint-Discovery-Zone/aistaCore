@@ -141,6 +141,8 @@ pub struct Task {
     pub wait_mask: u64,
     /// Capability slot reserved by a receiver waiting via SYS_RECV_REPLY.
     pub recv_reply_slot: u16,
+    /// Fixed-priority policy weight, 0..=7. Ignored by round-robin policy.
+    pub priority: u8,
 }
 
 pub const EMPTY_TASK: Task = Task {
@@ -157,6 +159,7 @@ pub const EMPTY_TASK: Task = Task {
     kill_pending: false,
     wait_mask: 0,
     recv_reply_slot: NO_OBJ,
+    priority: 0,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1175,6 +1178,10 @@ pub unsafe fn install_bootstrap_task(as_idx: usize, entry: usize, sp: usize) -> 
     t.gen = gen;
     t.refs = 1;
     t.state = TaskState::Running;
+    // Boot policy owns CPU 0 and default policy is round-robin. Under the
+    // opt-in fixed-priority policy, keep policy setup in the bootstrap task
+    // from being preempted by tasks it has not configured yet.
+    t.priority = 7;
     t.as_idx = as_idx as u16;
     t.frame.sstatus = 1 << 5; // SPIE=1: U-mode runs with interrupts enabled
     t.frame.sepc = entry;
@@ -2496,6 +2503,27 @@ unsafe fn sys_mmio_map(
     0
 }
 
+unsafe fn sys_sched_policy(cur: usize, auth_handle: usize, mode: usize) -> isize {
+    if let Err(e) = lookup_rights(cur, auth_handle, KIND_AUTHORITY, RIGHT_ALLOC_TASK as u32) {
+        return e;
+    }
+    if mode > SCHED_FIXED_PRIORITY { return ERR_INVAL; }
+    SCHEDULER_POLICY.store(mode, core::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+unsafe fn sys_task_priority(cur: usize, handle: usize, priority: usize) -> isize {
+    if priority > 7 { return ERR_INVAL; }
+    let cap = match lookup_rights(cur, handle, KIND_TASK, RIGHT_TCTL as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let t = &mut *task_ptr(cap.idx as usize);
+    if matches!(t.state, TaskState::Unused | TaskState::Dead) { return ERR_BADF; }
+    t.priority = priority as u8;
+    0
+}
+
 /// Dispatch a syscall. Called with KERNEL_LOCK held; `cur` is Running on `hart`.
 pub unsafe fn sys_dispatch(
     cur: usize,
@@ -2554,6 +2582,8 @@ pub unsafe fn sys_dispatch(
         SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
         SYS_RDTIME => crate::memory::read_time() as isize,
         SYS_CAP_RESOLVE => sys_cap_resolve(cur, a0),
+        SYS_SCHED_POLICY => sys_sched_policy(cur, a0, a1),
+        SYS_TASK_PRIORITY => sys_task_priority(cur, a0, a1),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
             INJECT_USER_COPY.store(1, core::sync::atomic::Ordering::SeqCst);

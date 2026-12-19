@@ -1,6 +1,6 @@
 # aistaCore RV64 微内核：QEMU v1.0 验收审计（未签收）
 
-日期：2026-12-19。代码基线：`7b5b8cc`（`main`，已推送
+日期：2026-12-19。代码基线：`7b5b8cc` 加上后续文档/调度策略增量（`main`，已推送
 `https://github.com/zeionl84/aistaCore.git`）。结论：**QEMU 内的真实 U-mode
 微内核纵向机制可构建、可复跑，稳定世代句柄和只读调用锁旁路已实现并有实跑证据；
 但仍不满足任务书全部最终验收条件，不能签署为完整 v1.0。** 本文覆盖早期以
@@ -33,6 +33,7 @@
 | 服务/SDK | no_std SDK 提供 Cap、同步 RPC/一次性 Reply、通知、typed `KvClient`/`AuditClient`、Frame/AddressSpace 和能力转移。固定 8 项 KV 服务同步委派独立审计服务，普通 typed 客户端与在途服务死亡恢复；另有独立共享帧零拷贝服务示例。没有通用监督器/版本冻结。 |
 | 性能 | 一键基准记录空只读 syscall、通知对、无竞争 yield、call/reply 分布/吞吐及 hart 位置。合入并实跑了只读 `SYS_HARTID`/`SYS_RDTIME` 旁路全局锁：前后各 3 次 QEMU 虚拟时基对照，详见 §3。其余共享状态路径仍经全局锁。 |
 
+| 调度策略新增验收 | `QEMU_SMP_LIST="1 2 4" bash scripts/regression.sh smoke` rc=0，三个配置均 all checks passed；`bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0。普通测试计数为 635/5/9/4（新增三 guard 正常退出，负例计数不变） | [策略验收日志](evidence/sched/qemu-scheduler-policy.log)、[完整回归摘要](evidence/g7/regression-scheduler-policy.log.gz) |
 ## 3. 当前验证证据（QEMU 8.2.2 + rustc 1.85.1）
 
 | 验证 | 结果 | 证据 |
@@ -57,7 +58,8 @@
 3. **G6 只取得专项优化，不等于共享 IPC 可扩展。** 本次旁路了无共享状态的只读
    调用；通知、RPC、映射、能力修改仍在粗粒度全局锁下，call/reply 多数样本仍同
    hart。没有生产延迟目标或硬件扩展性结论，本轮不宣称 R-18 完成。
-4. **调度/并发证明有限。** R-16 仍只有固定时间片轮转，没有可配置或用户态调度策略；
+4. **调度/并发证明有限。** R-16 已最小实现可选 RoundRobin/FixedPriority 策略和
+   权重接口，但不是用户态可下载策略者或严格全局优先级屏障，不保证实时性/公平性；
    G1 的迁移是自然调度下协作观测，全路径故障注入、长期合法变更随机并发、形式化
    线性化证明未完成。R-14 状态机表、R-27/R-28 完整 ABI 逐调用契约与漂移检查仍是
    中期状态。不能由有限随机通过推导“无竞态/无 ABA”。
@@ -82,5 +84,5 @@ BENCH_RUNS=3 BENCH_REPORT=/tmp/aista-ipc.md bash scripts/bench-ipc.sh
 ```
 
 最终签署建议：以当前 `main` 作为可运行、可复现、诚实标注剩余门槛的 QEMU 发布
-候选/审计版本；完成 §4 的 G3 通用资源、G6 共享 IPC 优化、调度/ABI 收口及对应
+候选/审计版本；完成 §4 的 G3 通用资源、G6 共享 IPC 优化、调度策略扩展/ABI 收口及对应
 证据后，才标记完整 v1.0。

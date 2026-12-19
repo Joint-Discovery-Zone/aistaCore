@@ -47,10 +47,12 @@ static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_
 static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
 static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
 static CAP_CHURN_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_churn.bin"));
+static SCHED_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/sched_worker.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
 const OWN_STACK_PAGES: usize = 4;
+const SCHED_GUARDS: usize = 3;
 const VA_DATA: usize = 0x6000_0000;
 const VA_DATA2: usize = 0x6000_1000;
 const VA_DATA3: usize = 0x6000_2000;
@@ -385,6 +387,55 @@ fn test_preemption_pair() {
     cleanup_task(b.1, b.0);
     cleanup_task(a.1, a.0);
     done("preemption pair");
+}
+
+fn test_scheduler_policy() {
+    log("init: scheduler policy begin\n");
+    let nlow = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "sched low notify");
+    let nhigh = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "sched high notify");
+    let low = load_task(SCHED_WORKER_IMG, 0);
+    let high = load_task(SCHED_WORKER_IMG, 0);
+    // Occupy every possible other physical hart above low's priority. Without
+    // these guards an idle hart could fairly execute the low task concurrently
+    // on SMP even though the local priority scheduler prefers the high task.
+    let guard_work: [usize; SCHED_GUARDS] = [20_000_000; SCHED_GUARDS];
+    let mut guards = [(0usize, 0usize); SCHED_GUARDS];
+    for i in 0..guards.len() {
+        guards[i] = load_task(SCHED_WORKER_IMG, guard_work[i]);
+        expect_eq(syscall(SYS_TASK_PRIORITY, guards[i].1, 4, 0, 0), 0, "set guard priority");
+    }
+    if syscall(SYS_CAP_GRANT, low.1, 0, nlow, RIGHT_NOTIFY) < 0 { fail("grant low notify"); }
+    if syscall(SYS_CAP_GRANT, high.1, 0, nhigh, RIGHT_NOTIFY) < 0 { fail("grant high notify"); }
+    expect_eq(syscall(SYS_TASK_PRIORITY, low.1, 0, 0, 0), 0, "set low priority");
+    expect_eq(syscall(SYS_TASK_PRIORITY, high.1, 5, 0, 0), 0, "set high priority");
+    expect_eq(syscall(SYS_TASK_PRIORITY, high.1, 8, 0, 0), ERR_INVAL, "priority range checked");
+    expect_eq(syscall(SYS_TASK_PRIORITY, AUTH, 3, 0, 0), ERR_BADF, "priority needs TCB capability");
+    expect_eq(syscall(SYS_SCHED_POLICY, AUTH, 2, 0, 0), ERR_INVAL, "sched policy range checked");
+    expect_eq(syscall(SYS_SCHED_POLICY, low.0, 1, 0, 0), ERR_BADF, "sched policy needs authority");
+    expect_eq(syscall(SYS_SCHED_POLICY, AUTH, 1, 0, 0), 0, "select fixed-priority policy");
+    for i in 0..guards.len() {
+        start_task(guards[i].1, "start guard-priority worker");
+    }
+    start_task(low.1, "start low-priority worker");
+    start_task(high.1, "start high-priority worker");
+    if wait_status(high.1) != 0 { fail("high-priority worker status"); }
+    // Waking init from high's notification must let init run before low.
+    // The low bit is still unset: under round-robin it would already be set.
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_POLL, nlow, &mut word as *mut u64 as usize, 1, 0), ERR_AGAIN, "lower-priority worker did not run before init resumed");
+    if wait_status(low.1) != 0 { fail("low-priority worker status"); }
+    expect_eq(syscall(SYS_NOTIFY_POLL, nlow, &mut word as *mut u64 as usize, 1, 0), 0, "low-priority worker ran after init observed ordering");
+    if word != 1 { fail("low-priority notification payload"); }
+    for i in 0..guards.len() {
+        if wait_status(guards[i].1) != 0 { fail("guard-priority worker status"); }
+        cleanup_task(guards[i].1, guards[i].0);
+    }
+    cleanup_task(high.1, high.0);
+    cleanup_task(low.1, low.0);
+    delete_cap(nhigh, "delete high notify");
+    delete_cap(nlow, "delete low notify");
+    expect_eq(syscall(SYS_SCHED_POLICY, AUTH, 0, 0, 0), 0, "restore round-robin policy");
+    done("selectable round-robin/fixed-priority scheduling policy");
 }
 
 fn test_fault_probes() {
@@ -1735,6 +1786,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_rights_and_echo();
     test_capability_revoke_tree();
     test_preemption_pair();
+    test_scheduler_policy();
     test_fault_probes();
     test_task_lifecycle();
     test_notifications_and_cross_task_revoke();

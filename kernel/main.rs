@@ -442,16 +442,40 @@ fn init_hart_trap(hart: usize) {
 // Scheduler state (all under KERNEL_LOCK).
 // ---------------------------------------------------------------------------
 
+/// Scheduling policy is deliberately separate from eligibility and context
+/// switching. SYS_SCHED_POLICY may switch between these mechanisms at runtime.
+pub(crate) const SCHED_ROUND_ROBIN: usize = 0;
+pub(crate) const SCHED_FIXED_PRIORITY: usize = 1;
+pub(crate) static SCHEDULER_POLICY: AtomicUsize = AtomicUsize::new(SCHED_ROUND_ROBIN);
+
 unsafe fn pick_ready_locked(hart: usize) -> Option<usize> {
-    for off in 0..MAX_TASKS {
-        let idx = (SCAN_CURSOR + off) % MAX_TASKS;
-        if (*task_ptr(idx)).state == TaskState::Ready {
-            (*task_ptr(idx)).state = TaskState::Running;
-            HART_CURRENT[hart] = idx;
-            HART_USED[hart] = true;
-            SCAN_CURSOR = (idx + 1) % MAX_TASKS;
-            return Some(idx);
+    let policy = SCHEDULER_POLICY.load(Ordering::Relaxed);
+    let mut chosen = None;
+    if policy == SCHED_FIXED_PRIORITY {
+        let mut best_priority = 0u8;
+        for off in 0..MAX_TASKS {
+            let idx = (SCAN_CURSOR + off) % MAX_TASKS;
+            let t = &*task_ptr(idx);
+            if t.state == TaskState::Ready && (chosen.is_none() || t.priority > best_priority) {
+                chosen = Some(idx);
+                best_priority = t.priority;
+            }
         }
+    } else {
+        for off in 0..MAX_TASKS {
+            let idx = (SCAN_CURSOR + off) % MAX_TASKS;
+            if (*task_ptr(idx)).state == TaskState::Ready {
+                chosen = Some(idx);
+                break;
+            }
+        }
+    }
+    if let Some(idx) = chosen {
+        (*task_ptr(idx)).state = TaskState::Running;
+        HART_CURRENT[hart] = idx;
+        HART_USED[hart] = true;
+        SCAN_CURSOR = (idx + 1) % MAX_TASKS;
+        return Some(idx);
     }
     None
 }

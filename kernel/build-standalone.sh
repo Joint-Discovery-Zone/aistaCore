@@ -35,7 +35,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 
 # Test payloads are built before init because init embeds their raw images.
 kernel_suite=()
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc migrator chaos cap_churn init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc migrator chaos cap_churn sched_worker init; do
   init_suite=()
   if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_uart_rx_suite)

@@ -107,6 +107,11 @@ pub const SYS_CAP_RESOLVE: usize = 41;
 /// Nonblocking transfer of one or more generation-tagged capabilities.
 /// Arguments match SYS_CAP_SEND except a2 points to little-endian u64 handles.
 pub const SYS_CAP_SEND_TAGGED: usize = 42;
+/// Select the kernel scheduling policy with an authority carrying
+/// RIGHT_ALLOC_TASK: a1=0 round-robin (default), a1=1 fixed priority.
+pub const SYS_SCHED_POLICY: usize = 43;
+/// Assign a fixed scheduling priority 0..=7 to a live TCB using RIGHT_TCTL.
+pub const SYS_TASK_PRIORITY: usize = 44;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

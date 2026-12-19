@@ -71,8 +71,10 @@
 | 40 | TEST_FAULT | — | 仅 `aista_fault_suite` 测试内核存在；全零参数 arm 一次用户复制故障，其余构建返 NOSYS |
 | 41 | CAP_RESOLVE | slot | 裸槽只在此显式解析入口接受；有效当前槽返回新带标签句柄，空槽 BADF |
 | 42 | CAP_SEND_TAGGED | ep,msg,handles,count | ep 用标签；handles 指向 count 个本机当前标签（小端 u64），全部校验并原子移动后随 32B 消息发送，失败不改能力/队列 |
+| 43 | SCHED_POLICY | auth,mode | 需携带 `RIGHT_ALLOC_TASK` 的 authority；mode=0 轮转（默认）/1 固定优先级（每 hart 在就绪任务中取最高 priority，平手轮转），其他值 INVAL |
+| 44 | TASK_PRIORITY | tcb,priority | tcb 用当前标签且需 TCTL；priority 0..=7，范围外 INVAL，Dead/空槽 BADF；轮转策略忽略该值，固定优先级策略在下一次选中时生效 |
 
-编号 6 及 43 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..42 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
+编号 6 及 45 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..44 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
 
 ## 5. 调度、中断与当前验证边界
 
@@ -80,6 +82,20 @@
 - 外部中断：S-mode 读 PLIC claim，按 IRQ 绑定的通知发位；绑定/解绑/确认和 U-mode MMIO 分发由 cap 强制。真实 16550 UART 发送、PLIC 中断发送、socket RX 唤醒及驱动死亡重启已在 QEMU `-smp 1/2/4` 实跑；仍只一个设备，无 DMA/IOMMU/通用驱动框架或 E3。
 - 服务：SDK 的 Cap/RPC/一次性 Reply/通知/Frame/AS/typed KV/Audit；固定 8 项 KV 服务在每次请求前调用独立审计服务，普通客户端与服务间的在途死亡返回 NoEntry，经控制端点接收新实例降权能力；共享帧客户端/服务各自映射同一帧做零拷贝原地校验。没有通用服务监督、版本 ABI 冻结或生产加固。
 - 验证：普通 smoke 1/2/4、四核 8 次 stress、UART RX、opt-in fault suite、IPC 基线；详见实施日志与 `docs/evidence/`。G1 强制迁移/全路径故障注入、G6 一致收益优化与 E3、G7 最终干净复跑均未完成；本设计与 ABI 不得被宣传为 v1.0 已验收。
+## 调度机制与可切换策略
+
+内核只实现可信的 trap frame、抢占时间片与每 hart 选取就绪 TCB 的机制；策略是独立的
+`SCHEDULER_POLICY`（`kernel/main.rs`）。默认 `0=RoundRobin` 保持原有行为并忽略优先级。
+`SYS_SCHED_POLICY=43` 由携带 `RIGHT_ALLOC_TASK` 的 authority 在运行时选中
+`1=FixedPriority`；`SYS_TASK_PRIORITY=44` 用 TCTL 能力设置存活 TCB 的 0..=7 权重。
+固定优先级下每个 hart 在就绪任务中选择最大 priority，平手沿用原轮转游标；它不是
+全局优先级屏障，空闲 hart 可同时运行较低权重任务。优先级是调度策略元数据，不授予
+任何能力/内存权限。init 在切到固定优先级前已创建新任务权重为 0，自身权重为 7；普通
+验收测试会切到模式 1，用三个 guard 负载占住可能空闲的 hart，验证高权重探针先于 init
+的唤醒通知被调度、低权重任务尚未运行且之后仍能完成，最后恢复模式 0。该测试是 QEMU
+E2 策略机制证据，不是实时性/优先级反转或全负载调度公平性证明；用户态可下载策略者
+和内核态独立策略模块尚未实现。
+
 ## 只读观察系统调用的无锁快路径
 
 `SYS_HARTID` 与 `SYS_RDTIME` 不读写任何共享内核对象。`trap_handler` 在 U-mode

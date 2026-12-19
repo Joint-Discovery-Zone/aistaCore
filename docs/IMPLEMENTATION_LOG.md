@@ -429,3 +429,9 @@
 
 - 逐项对照 `kernel/abi.rs` 与 `kernel/objects.rs::sys_dispatch`，补齐 `docs/MICROKERNEL.md` §4 缺失的 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`；修正旧表把能力返回称为裸槽号的过时描述，明确 64 位标签句柄、`CAP_GRANT`/`RECV_REPLY`/`RECV_CAPS` 的目的裸槽与返回当前标签、legacy `CAP_SEND` 仅首次安装、`TEST_FAULT` 参数，以及 `UNMAP` 同步危险回收/可失败和 `FRAME_DONATE` 条件。
 - 本次为文档/契约核对，不改变内核代码；未将其写成新的 QEMU 运行或完整错误矩阵。R-27 仍为部分（逐错误×逐调用状态矩阵、ABI 漂移机器检查缺失）。
+
+### 扩展 Round 40：可切换调度策略机制（RoundRobin / FixedPriority）
+
+- 用户要求继续一次性完成 v1.0；先以用户明确指令恢复持续目标并扩大目标轮数。实现最小 R-16 策略分离：`kernel/abi.rs` 新增 `SYS_SCHED_POLICY=43` 与 `SYS_TASK_PRIORITY=44`；Task 增 `priority: u8`（EMPTY_TASK 清零，init=7）。`kernel/main.rs` 将就绪选取拆为独立 `SCHEDULER_POLICY`：默认 RoundRobin 保持原选择；FixedPriority 每 hart 选择最大权重、平手沿用轮转游标。优先级不授予权限，新模式不是跨 hart 全局屏障。
+- `objects.rs` 的 43 要求携带 `RIGHT_ALLOC_TASK` 的 authority、mode 仅 0/1；44 要求目标 TCB 当前带标签能力及 TCTL，priority 仅 0..=7，Dead/无效拒绝。新增 `kernel/users/sched_worker.rs` 探针/guard；init 新验收设 low=0、三个 guard=4、high=5，在固定优先级下等待高任务通知后，低任务仍未运行（POLL=AGAIN）；低任务随后完成并返回通知，最终恢复 RoundRobin。首次 -smp2 失败是空闲 hart 同时公平运行低权重任务，证明测试需占位而非可忽略的真实 SMP 现象；加入三 guard 后 -smp1/2/4 全部 `init: all checks passed`、`QEMU_SMOKE_OK harts=[1 2 4]`。
+- 新增三个正常退出 guard 使普通验收计数由 exited=630 变为 exited=635（faulted=5/killed=9/bad=4 均为预期负例），更新 `kernel/test-qemu.sh`、README、REQUIREMENTS 当前数值；未改历史日志。R-16 更新为 QEMU 最小机制已实现，保留内核接口而非用户态可下载策略、无实时/公平性证明的限制。
