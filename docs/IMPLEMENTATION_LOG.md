@@ -412,3 +412,9 @@
 - SDK `Cap::send_to` 改发 u64 标签并使用 42；`Receiver::receive_cap` 在 `SYS_RECV_CAPS` 成功后调用 `SYS_CAP_RESOLVE(destination)`，不再 `Cap::from_raw(slot)` 伪造世代。完整初始化测试的合法能力传递改走 tagged 接口；SDK blob/KV 服务实跑覆盖迁移后的 send_to/receive_cap。
 - `cap_churn.rs` 增加转移矩阵：每任务槽位耗尽复用后，旧标签和旧 u16 均 BADF 且当前能力保持可解析；第二代的 payload 经 tagged 发送成功并消耗源槽；在复用目的槽接收后重新安装为新标签，旧源标签与新标签不同且重放旧标签 BADF，重装句柄可删除。错误退出码33..47定位各断言。
 - 验证：`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc0 `RANDOM_SUITE_OK harts=[1 2 4]`；`bash scripts/regression.sh all` rc0（smoke -smp1/2/4、stress8/8、boot 7样本）。证据 `docs/evidence/g1/qemu-random-tagged-transfer-smp4.log`。ADR-0020/R-10/R-11/MICROKERNEL/README同步。
+
+### Round 38：只读观察系统调用旁路全局锁并做同基准前后对照
+
+- 先以 `BENCH_RUNS=3 bash scripts/bench-ipc.sh` 测改动前基线并保留 `docs/evidence/perf/ipc-before-fastpath.md`。`SYS_HARTID`/`SYS_RDTIME` 只读取调用 hart 或单调时间 CSR，不修改共享内核对象；`trap_handler` 对这两个 U-mode ecall 直接完成并推进 `sepc`，不取得全局对象锁。其余系统调用、定时/IPI 抢占和杀死观察路径未变。
+- 改动后复测 `docs/evidence/perf/ipc-after-fastpath.md`：空心调用中位 1 hart 774→412 ns/op、2 hart 823→360、4 hart 1395→402（各 3 次，QEMU 虚拟时基，只对本次对照成立）。4 hart 的只读调用不再比单核更慢，但通知、RPC 等共享路径仍经全局锁，未做或未宣称全面可扩展性/硬件验证。
+- `QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0（smoke 1/2/4、stress 8/8、boot 7 样本）。总结 `docs/evidence/perf/ipc-fastpath.md`；R-25 记录为 QEMU 专项已验证并保留剩余瓶颈。

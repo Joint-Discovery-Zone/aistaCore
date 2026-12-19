@@ -12,6 +12,8 @@
 //! slot. A single coarse-grain spinlock serializes kernel state and is released
 //! while U-mode runs. The lock is deliberately conservative: it is a
 //! correctness mechanism for this small kernel, not a performance claim.
+//! Pure observations (`SYS_HARTID`/`SYS_RDTIME`) bypass this lock. All shared
+//! object operations, including IPC/RPC, remain serialized by it.
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]
@@ -584,6 +586,25 @@ unsafe fn start_hart(hart: usize) -> ! {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame {
     unsafe {
+        // Pure observations of the calling hart or monotonic timebase touch
+        // no shared kernel object. Complete these two ecalls directly from
+        // U-mode without taking the global object lock. Other interrupts
+        // (including timer/IPI kill points) are still delivered normally.
+        if (*frame).scause == 8 {
+            match (*frame).regs[17] {
+                SYS_HARTID => {
+                    (*frame).regs[10] = hart;
+                    (*frame).sepc = (*frame).sepc.wrapping_add(4);
+                    return frame;
+                }
+                SYS_RDTIME => {
+                    (*frame).regs[10] = crate::memory::read_time() as usize;
+                    (*frame).sepc = (*frame).sepc.wrapping_add(4);
+                    return frame;
+                }
+                _ => {}
+            }
+        }
         lock_kernel(hart);
         let incoming = *frame;
         if incoming.sstatus & (1 << 8) != 0 {

@@ -36,7 +36,7 @@
 | R-22 | 通知完整语义 | 已实现/待强化 | word、wait/poll/mask、多等待者按 mask 部分消费；G5 通知门与 G4 驱动信号使用。 | 64-bit、并发高频 signal/wait 压力有限；无形式化验证。 |
 | R-23 | 用户态中断与真实驱动 | 已实现/待强化 | 受保护 MMIO cap/页映射权限；真实 U-mode 16550 轮询、PLIC 中断发送、socket RX 外部唤醒、驱动死亡解绑/重启实跑，1/2/4 hart。 | 只一个 UART；无一般设备模型、多共享设备、DMA/IOMMU、完整孤儿 IRQ 压力；空闲核仍轮询 PLIC claim。 |
 | R-24 | 性能指标可比较 | 已实现/待强化 | `scripts/bench-ipc.sh` 经 SYS_RDTIME 测空 syscall/通知/yield/RPC 分布吞吐，1/2/4 hart 各3次，报告 `docs/evidence/perf/ipc-baseline.md`。 | 仅 QEMU 相对时基，缺清晰 CPU 工作量归一化、真实板 E3、完整内存/调度指标。 |
-| R-25 | 性能优化前有依据、不改语义 | 未实现 | 有基线及三组拒绝的空闲退让实验 `docs/evidence/perf/idle-wait-experiment.md`；改进未合入。 | 尚无经对照证实收益的快路径/锁优化与前后证据。负结果不等同满足本项。 |
+| R-25 | 性能优化前有依据、不改语义 | **已实现（QEMU，专项）** | 改动前先测同版 IPC 基线；只读核号/时基旁路全局锁（`trap_handler` 纯观察快路径），前后各 3 次：4 hart 空只读调用中位 1395→402 ns/op，1 hart 774→412，2 hart 823→360；完整回归/随机通过，详见 `docs/evidence/perf/ipc-fastpath.md`。 | 仅覆盖无共享状态的只读调用；IPC/通知/RPC/映射仍经全局锁，未证明其多核线性扩展；不以固定周期目标或硬实机性能签收。 |
 | R-26 | 证据等级真实 | 已实现/待强化 | 日志/追踪区分 E1/E2/E3；E3 明确缺失；每增量记录失败、限制与命令。 | 持续执行；未有目标硬件证据与独立复现者报告。 |
 | R-27 | ABI 契约完整可查 | 部分 | `kernel/abi.rs` 常量与注释、README 边界、日志；新增 opt-in syscall 明确编译隔离。 | `docs/MICROKERNEL.md` 未随 32–40 syscall 全面更新；错误/权限/原子性/并发线性化逐调用表不完整。 |
 | R-28 | 契约单一事实来源 | 部分 | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。 | 无机器检查的 ABI 生成/漂移检测；结构偏移、环境参数与文档手工同步。 |

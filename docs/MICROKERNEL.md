@@ -78,3 +78,10 @@
 - 外部中断：S-mode 读 PLIC claim，按 IRQ 绑定的通知发位；绑定/解绑/确认和 U-mode MMIO 分发由 cap 强制。真实 16550 UART 发送、PLIC 中断发送、socket RX 唤醒及驱动死亡重启已在 QEMU `-smp 1/2/4` 实跑；仍只一个设备，无 DMA/IOMMU/通用驱动框架或 E3。
 - 服务：SDK 的 Cap/RPC/一次性 Reply/通知/Frame/AS/typed KV/Audit；固定 8 项 KV 服务在每次请求前调用独立审计服务，普通客户端与服务间的在途死亡返回 NoEntry，经控制端点接收新实例降权能力；共享帧客户端/服务各自映射同一帧做零拷贝原地校验。没有通用服务监督、版本 ABI 冻结或生产加固。
 - 验证：普通 smoke 1/2/4、四核 8 次 stress、UART RX、opt-in fault suite、IPC 基线；详见实施日志与 `docs/evidence/`。G1 强制迁移/全路径故障注入、G6 一致收益优化与 E3、G7 最终干净复跑均未完成；本设计与 ABI 不得被宣传为 v1.0 已验收。
+## 只读观察系统调用的无锁快路径
+
+`SYS_HARTID` 与 `SYS_RDTIME` 不读写任何共享内核对象。`trap_handler` 在 U-mode
+ecall 入口直接返回调用 hart 号或读取 time CSR 并推进 `sepc`，不再获取全局对象锁；
+其余系统调用仍持锁。定时器/IPI 抢占路径不变，挂起杀死在下一次定时器/IPI trap
+被观察。QEMU 前后对照及中心值见 `docs/evidence/perf/ipc-fastpath.md`；该优化不改变
+IPC/RPC 的全局锁边界，也不构成硬件性能结论。
