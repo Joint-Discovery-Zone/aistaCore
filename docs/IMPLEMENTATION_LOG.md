@@ -199,3 +199,15 @@
   RIGHT_WAIT|RIGHT_NOTIFY，去掉了该窗口的 sleep/yield 猜测。
 - 修复后连续两轮完整 smoke 均通过 -smp1/2/4，`QEMU_SMOKE_OK harts=[1 2 4]`；证据
   `docs/evidence/g3/qemu-smoke-frame-donation.log`。计数仍 `exited=618 faulted=4 killed=4 bad=3`。
+
+## 2026-12-19 — G1 验证：最新内核八轮四 hart 压力复跑
+
+- 在 d9e4bf5（WAIT 环修复、确定性 CALL 取消握手、帧捐赠复用、多 AS 共享等全部合入）之后，执行
+  `source scripts/aista-env.sh && bash scripts/regression.sh stress`。该入口调用已有
+  `kernel/test-stress.sh`，默认 8 轮独立 QEMU 启动，每轮 `-smp 4`，每轮重新构建并运行完整串口
+  契约（600 轮抢占/回收窗口、同步 shootdown、阻塞杀死、5000 随机非法 syscall、全部新增负例）。
+- 结果：8/8 轮均 `OK: -smp 4 online=4 harts_used=4`、`QEMU_SMOKE_OK harts=[4]`，最终
+  `AISTA_STRESS_OK runs=8 harts=4`，退出码 0，无 panic/死锁/期望缺失。证据已以本次日志替换旧版
+  `docs/evidence/g1/qemu-stress.log`。
+- 这是对现有并发修复与新增功能的压力回归证据；仍不替代针对性 AS 销毁/撤销/共享写负例、确定性
+  故障注入或全 syscall 逐项审计，因此 G1 相关任务仍保持未完成。
