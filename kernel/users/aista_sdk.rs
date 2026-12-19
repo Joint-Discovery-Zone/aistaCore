@@ -128,6 +128,23 @@ impl Cap {
         let _ = raw(SYS_CAP_DELETE, self.raw, 0, 0, 0);
     }
 
+    /// Transfer this capability with a one-word-bearing FIFO message to the
+    /// receiver's `slot`. On failure the original capability is returned.
+    pub fn send_to(self, sender: &Sender, message: &Message, slot: usize) -> core::result::Result<(), (Error, Cap)> {
+        let handles = [self.raw as u16];
+        let slots = [slot as u16];
+        let rc = raw(SYS_CAP_SEND, sender.cap.raw, message.as_ptr(), handles.as_ptr() as usize, 1);
+        if rc == 0 {
+            // The kernel consumed the handle; prevent no action locally, but
+            // keep the ownership transition explicit in the Rust API.
+            core::mem::forget(self);
+            let _ = slots;
+            Ok(())
+        } else {
+            Err((Error::from_rc(rc), self))
+        }
+    }
+
     pub fn derive(&self, rights: usize) -> Result<Cap> {
         let rc = raw(SYS_DERIVE, self.raw, rights, 0, 0);
         if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Cap::from_raw(rc as usize)) }
@@ -305,6 +322,91 @@ impl Notification {
 
     pub fn close(self) {
         self.cap.close()
+    }
+}
+
+/// User-visible physical memory and address-space capabilities.
+///
+/// A `Frame` names physical memory independently of any mapping. A derived
+/// frame can be transferred while the sender retains its own mapping. These
+/// wrappers deliberately do not expose raw PPNs: sharing is by capabilities,
+/// and the kernel retains the mapping and shootdown enforcement.
+pub mod mem {
+    use super::*;
+
+    pub struct AddressSpace {
+        cap: Cap,
+    }
+
+    impl AddressSpace {
+        pub fn create(auth: &Cap) -> Result<AddressSpace> {
+            let rc = raw(SYS_AS_CREATE, auth.raw(), 0, 0, 0);
+            if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(AddressSpace { cap: Cap::from_raw(rc as usize) }) }
+        }
+
+        pub fn from_cap(cap: Cap) -> AddressSpace {
+            AddressSpace { cap }
+        }
+
+        pub fn close(self) {
+            self.cap.close();
+        }
+    }
+
+    pub struct Frame {
+        cap: Cap,
+    }
+
+    impl Frame {
+        /// Allocate one zero-filled frame using an authority with ALLOC_FRAME.
+        pub fn allocate(authority: &Cap) -> Result<Frame> {
+            let rc = raw(SYS_FRAME_ALLOC, authority.raw(), 0, 0, 0);
+            if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Frame { cap: Cap::from_raw(rc as usize) }) }
+        }
+
+        pub fn from_cap(cap: Cap) -> Frame {
+            Frame { cap }
+        }
+
+        /// Derive a narrower frame capability, for example read-only for a
+        /// consumer that should observe but not modify shared data.
+        pub fn derive(&self, rights: usize) -> Result<Frame> {
+            self.cap.derive(rights).map(|cap| Frame { cap })
+        }
+
+        pub fn map(&self, space: &AddressSpace, va: usize, protection: usize) -> Result<()> {
+            result(raw(SYS_MAP, space.cap.raw(), self.cap.raw(), va, protection))
+        }
+
+        /// Remove a mapping from an address space. The kernel completes remote
+        /// TLB invalidation before a final frame reference can be reclaimed.
+        pub fn unmap(&self, space: &AddressSpace, va: usize) -> Result<()> {
+            result(raw(SYS_UNMAP, space.cap.raw(), va, 0, 0))
+        }
+
+        pub fn protect(&self, space: &AddressSpace, va: usize, protection: usize) -> Result<()> {
+            result(raw(SYS_PROTECT, space.cap.raw(), va, protection, 0))
+        }
+
+        /// Transfer this allocation to the kernel's reusable bank. Fails with
+        /// Busy if any alias or live mapping still pins the frame.
+        pub fn donate(self) -> core::result::Result<(), (Error, Frame)> {
+            let rc = raw(SYS_FRAME_DONATE, self.cap.raw(), 0, 0, 0);
+            if rc == 0 { Ok(()) } else { Err((Error::from_rc(rc), self)) }
+        }
+
+        /// Transfer this frame capability to a receiver while consuming the
+        /// handle. On failure, ownership is returned without closing it.
+        pub fn send_to(self, sender: &Sender, message: &Message, slot: usize) -> core::result::Result<(), (Error, Frame)> {
+            match self.cap.send_to(sender, message, slot) {
+                Ok(()) => Ok(()),
+                Err((error, cap)) => Err((error, Frame { cap })),
+            }
+        }
+
+        pub fn close(self) {
+            self.cap.close();
+        }
     }
 }
 

@@ -52,6 +52,12 @@ init: U-mode KV service, typed SDK client, in-flight death and capability recove
 4. 在 `kernel/build-standalone.sh` 的镜像列表加入程序；在 `kernel/users/init.rs` 中通过 `load_task`/`load_into`、`CAP_GRANT` 和 `TASK_START` 装载并授权。不要将 ELF 解析或业务逻辑移到内核。
 5. 在 `kernel/test-qemu.sh` 加自动断言与预期退出计数。加载镜像必须是可执行的用户 ELF 原始映像，并导出 `service_main` 入口。
 
+## 零拷贝共享内存（`sdk::mem`）
+
+`AddressSpace` 包装带 `MAP|UNMAP|PROTECT` 的 AS 能力；`Frame` 包装物理页帧能力，不暴露 PPN。`Frame::allocate(&authority)` 需要授权中的 `ALLOC_FRAME`，`derive(rights)` 可降权或生成独立句柄，`map/protect/unmap` 将权限操作交给内核并同步完成 TLB shootdown。`Cap::send_to` / `Frame::send_to` 将单个叶子能力作为端点消息传递，成功时消耗调用方句柄，失败时原样返回句柄供重试或关闭；`Receiver::receive_cap` 在空队列时返回 `TryAgain`，可让出后重试。`Frame::donate` 仅在无别名且无活动映射时归还内核页帧池，否则返回 `Busy` 并把所有权退回调用者。
+
+`kernel/users/blob_client.rs` 与 `blob_service.rs` 是完整例子：`init` 只给客户端帧分配权、自己的 AS 能力、端点发送能力；给服务接收能力、自己的 AS 能力。客户端分配并映射一页、写 64 字节模式、派生读写 frame 并发送给服务；服务收到后在**自己的地址空间**映射同一物理页，原地校验、写确认标记、解除映射并关闭派生句柄。客户端同步 call 返回后从原有映射直接读取服务写入的标记（回复只带校验和，不携带数据），随后解除自己的映射并把原始 frame 归还页帧池。两次跨地址空间写入均无内核数据拷贝；权限和撤销仍由 Frame/AS 能力决定。普通串口中的 `aista: blob-sdk-zero-copy-ok` 是此路径成功的标记。
+
 ## 明确边界
 
-KV 存储是固定 8 项、单服务串行的内存策略示例，不含持久化、并发锁或大消息零拷贝。SDK 尚无文档生成、SemVer/稳定 ABI 保证、独立 crate、跨进程 `Box`/集合运行时。它是 G5 的可运行最小增量，不表示 G5 的驱动服务、服务发现、端到端共享资源和完整发布文档已经完成。
+KV 存储是固定 8 项、单服务串行的内存策略示例，不含持久化、并发锁或大消息；大块数据当前通过 `sdk::mem` 的独立共享帧服务示例验证，尚未并入 KV 或自描述大消息协议。SDK 尚无文档生成、SemVer/稳定 ABI 保证、独立 crate、跨进程 `Box`/集合运行时。它是 G5 的可运行最小增量，不表示 G5 的驱动服务、服务发现、端到端共享资源和完整发布文档已经完成。

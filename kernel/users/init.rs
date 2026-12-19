@@ -40,6 +40,8 @@ static UART_RX_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/u
 static AUDIT_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/audit_service.bin"));
 static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_service.bin"));
 static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
+static BLOB_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_service.bin"));
+static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_client.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1340,6 +1342,47 @@ fn test_sdk_kv_service_and_recovery() {
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 
+fn test_blob_sdk_zero_copy_shared_frame() {
+    // Ordinary client owns the frame and maps it; the service receives a
+    // derived Frame capability over the endpoint, maps the same physical page
+    // in its own AS, writes an acknowledgement in place and unmaps. Neither
+    // task ever receives the other's AS or a raw physical address.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "blob endpoint");
+    let (svc_as, svc) = load_task(BLOB_SERVICE_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, svc, 0, ep, RIGHT_RECV), 0, "grant blob receive");
+    expect_eq(
+        syscall(SYS_CAP_GRANT, svc, 2, svc_as, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT),
+        2,
+        "grant blob service its address-space cap",
+    );
+    let client_send = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive blob client send");
+    let (client_as, client) = load_task(BLOB_CLIENT_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, client, 0, client_send, RIGHT_SEND),
+        0,
+        "grant blob client send",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, client, 2, AUTH, RIGHT_ALLOC_FRAME),
+        2,
+        "grant frame-only authority to blob client",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, client, 3, client_as, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT),
+        3,
+        "grant blob client its address-space cap",
+    );
+    start_task(svc, "blob zero-copy service start");
+    start_task(client, "blob zero-copy client start");
+    if wait_status(client) != 0 { fail("blob SDK client workflow"); }
+    if wait_status(svc) != 0 { fail("blob service shutdown"); }
+    cleanup_task(svc, svc_as);
+    cleanup_task(client, client_as);
+    delete_cap(client_send, "delete derived blob client send");
+    delete_cap(ep, "delete blob endpoint");
+    done("ordinary SDK client shares derived frame with separate service, observes in-place writes, returns frame to bank");
+}
+
 fn test_external_uart_rx_interrupt() {
     // QEMU's dedicated RX controller injects bytes only after this task has
     // armed the 16550 and announced readiness. No syscall carries host input:
@@ -1523,6 +1566,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     #[cfg(aista_uart_rx_suite)]
     test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();
+    test_blob_sdk_zero_copy_shared_frame();
 
     log("init: all checks passed\n");
     exit(0)

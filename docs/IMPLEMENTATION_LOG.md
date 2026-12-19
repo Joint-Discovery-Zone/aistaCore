@@ -287,3 +287,10 @@
 - SDK 新增 `audit::{AuditLog, AuditClient}`。KV 服务把 handle 2 的只发送能力封装为 `AuditClient`，处理每次 KV 请求时先同步调用审计服务；只有审计成功才调用 `KvStore::handle` 修改本地状态并回复。审计服务死亡或调用失败时 KV 任务退出，等待中的调用由回复能力撤销得到确定错误，不先提交一个状态变更。
 - `test_sdk_kv_service_and_recovery` 分别启动普通链和旧/新 KV 恢复链，均由初始化任务分发独立审计端点。普通客户端与恢复后的客户端都通过高层 API 查询审计计数非零，再关闭审计服务。普通链增加 1 个审计任务，恢复链增加 1 个，二者正常退出，故 smoke 预期从 `exited=626` 更新为 628；其余负例计数不变。
 - 验证：`bash scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 均通过，普通串口 `AISTA_DONE exited=628 faulted=4 killed=6 bad=4`，证据 `docs/evidence/g5/qemu-three-service-smoke.log`；`bash scripts/regression.sh stress` rc=0，`-smp 4` 完整回归重复 8 次通过 `AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g5/qemu-three-service-stress.log`。
+
+## 2026-12-19 — G3/G5 增量：高层零拷贝共享帧 SDK 与服务原地校验
+
+- `kernel/users/aista_sdk.rs` 新增 `sdk::mem::{AddressSpace, Frame}` 与 `Cap::send_to` / `Frame::send_to`：封装分配、降权派生、映射/权限/解除映射、能力随消息转移和归还页帧；不暴露 PPN。跨地址空间映射变更继续走内核 shootdown。
+- 新增真实 U-mode `kernel/users/blob_service.rs`、`kernel/users/blob_client.rs`。init 只给客户端 `ALLOC_FRAME` 授权子集、自身 AS 能力、端点发送能力；给服务接收能力与自身 AS 能力。客户端分配并映射帧、写 64 字节模式、发送派生读写帧帧能力并同步调用服务；服务在自己的 AS 映射同一物理页、原地校验、写入 ACK 标记、unmap、关闭派生句柄后回复。客户端只从回复取得校验和，从自己的既有映射读取 ACK/校验数据，随后解除映射并把无别名、无 PTE 的原始帧 donate 回页池。无内核数据拷贝，服务不持有客户端 AS 能力、双方均未获得物理地址。
+- 验证：`bash scripts/regression.sh smoke` rc=0，QEMU `-smp 1/2/4` 全部通过 `QEMU_SMOKE_OK harts=[1 2 4]`，串口含 `aista: blob-sdk-zero-copy-ok`，普通完成计数 `exited=630 faulted=4 killed=6 bad=4`（新增服务/客户端两任务）。证据 `docs/evidence/g5/qemu-shared-memory-sdk-smoke.log`。 `bash scripts/regression.sh stress` rc=0，`-smp 4` 完整回归重复 8 次通过 `AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g5/qemu-shared-memory-sdk-stress.log`。
+- 这是高层 SDK 与真实二地址空间共享的增量：尚未实现变长/大消息自描述零拷贝协议、服务发现、内核对象存储全面改为用户供给、持久驱动服务与服务版本化；G3/G5 其余及 G1/G4/G6/G7 未完成项仍开放。

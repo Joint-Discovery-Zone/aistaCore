@@ -1,0 +1,13 @@
+=== QEMU virt -smp 1 ===
+aista: blob-service-done
+aista: blob-sdk-zero-copy-ok
+OK: -smp 1 online=1 harts_used=1
+=== QEMU virt -smp 2 ===
+aista: blob-service-done
+aista: blob-sdk-zero-copy-ok
+OK: -smp 2 online=2 harts_used=2
+=== QEMU virt -smp 4 ===
+aista: blob-service-done
+aista: blob-sdk-zero-copy-ok
+OK: -smp 4 online=4 harts_used=4
+QEMU_SMOKE_OK harts=[1 2 4]
