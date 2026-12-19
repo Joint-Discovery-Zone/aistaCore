@@ -225,3 +225,11 @@
 - 同步回归 `bash scripts/regression.sh smoke`：-smp 1/2/4 全过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 exited=618 faulted=4 killed=4 bad=3，证据 `docs/evidence/g1/qemu-smoke-unmap-reclaim-order.log`。
 - 压力回归 `bash scripts/regression.sh stress`：8/8 轮独立 -smp4 全过，`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g1/qemu-stress-unmap-reclaim-order.log`。
 - 现有测试只能证明修复后全契约/压力通过；该顺序竞态没有被旧测试确定性触发，仍需专门的注入/调度证据，G1 不因此标为全部完成。
+
+## 2026-12-19 — G1 syscall 契约：拒绝权限掩码高位截断
+
+- 审计 `sys_derive` / `sys_cap_grant` 发现二者把 `usize requested` 直接截断为 `u32`。若调用者传入 `(1 << 32) | RIGHT_ALLOC_TASK`，高位被静默丢弃，畸形请求反而被当作低 32 位的合法子集成功创建能力。这违反保留/越界参数应拒绝且不得产生副作用的契约。
+- 修复：两个入口在检查权限前先要求 `requested <= u32::MAX`，否则返回 `ERR_INVAL`，不分配槽、不改写目标槽。合法 32 位请求路径不变。
+- 扩展 `test_invalid_syscall_matrix`：对有效 AUTH 能力派生带高位掩码必须 `ERR_INVAL`；对有效帧能力向 `usize::MAX` 写 8 字节必须 `ERR_FAULT` 且不改变资源；清理后继续全契约。`kernel/test-qemu.sh` 对应期望更新。
+- `bash scripts/regression.sh smoke`：-smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 exited=618 faulted=4 killed=4 bad=3。证据 `docs/evidence/g1/qemu-smoke-rights-truncation.log`。
+- 本轮只覆盖 derive 的有效句柄高位用例及帧写入坏指针；grant 的修复由相同检查直接保护，尚未单列跨任务测试，整体 G1 仍未全部完成。

@@ -1159,6 +1159,11 @@ unsafe fn sys_derive(cur: usize, old_handle: usize, requested: usize) -> isize {
     if !object_alive(&old) {
         return ERR_BADF;
     }
+    // Rights are a 32-bit mask. Never silently discard high bits of the
+    // syscall argument: a malformed request must not become a valid subset.
+    if requested > u32::MAX as usize {
+        return ERR_INVAL;
+    }
     let req = requested as u32;
     if req == 0 || req & !allowed_rights(old.kind).unwrap_or(0) != 0 {
         return ERR_INVAL;
@@ -1263,6 +1268,11 @@ unsafe fn sys_cap_grant(
         return ERR_BADF;
     }
     if dest_slot >= MAX_CAPS {
+        return ERR_INVAL;
+    }
+    // As in derive, reject reserved high bits instead of truncating a
+    // requested privilege mask to the low 32 bits.
+    if requested > u32::MAX as usize {
         return ERR_INVAL;
     }
     let req = requested as u32;

@@ -1085,7 +1085,22 @@ fn test_invalid_syscall_matrix() {
             fail("unknown syscall must return ERR_NOSYS");
         }
     }
-    done("5000 invalid syscall argument combinations rejected");
+    // Valid source capability, reserved high bits in the requested rights
+    // mask. Truncating to 32 bits would accidentally accept the low subset.
+    let oversized = (1usize << 32) | RIGHT_ALLOC_TASK;
+    expect_eq(
+        syscall(SYS_DERIVE, AUTH, oversized, 0, 0),
+        ERR_INVAL,
+        "derive must reject rights above bit 31",
+    );
+    let f = must(syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0), "frame for bad-copy test");
+    expect_eq(
+        syscall(SYS_FRAME_WRITE, f, usize::MAX, 8, 0),
+        ERR_FAULT,
+        "frame write must reject wrapped user pointer range",
+    );
+    delete_cap(f, "delete frame after bad-copy test");
+    done("5000 invalid syscall argument combinations plus valid-handle bad copies rejected");
 }
 
 fn test_cap_slot_exhaustion_rolls_back() {
