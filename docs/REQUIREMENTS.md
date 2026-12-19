@@ -35,7 +35,7 @@
 | R-21 | 一次性不可伪造 Reply | 已实现/待强化 | 内核安装 Reply cap；伪造/重放/转发拒绝、服务死亡 ERR_NOENT、调用者取消、三轮回调实跑。 | 固定容量/内联 32B；与更复杂多并发服务调用压力有限。 |
 | R-22 | 通知完整语义 | 已实现/待强化 | word、wait/poll/mask、多等待者按 mask 部分消费；G5 通知门与 G4 驱动信号使用。 | 64-bit、并发高频 signal/wait 压力有限；无形式化验证。 |
 | R-23 | 用户态中断与真实驱动 | 已实现/待强化 | 受保护 MMIO cap/页映射权限；真实 U-mode 16550 轮询、PLIC 中断发送、socket RX 外部唤醒、驱动死亡解绑/重启实跑，1/2/4 hart。 | 只一个 UART；无一般设备模型、多共享设备、DMA/IOMMU、完整孤儿 IRQ 压力；空闲核仍轮询 PLIC claim。 |
-| R-24 | 性能指标可比较 | 已实现/待强化 | `scripts/bench-ipc.sh` 经 SYS_RDTIME 测空 syscall/通知/yield/RPC 分布吞吐，1/2/4 hart 各3次，报告 `docs/evidence/perf/ipc-baseline.md`。 | 仅 QEMU 相对时基，缺清晰 CPU 工作量归一化、真实板 E3、完整内存/调度指标。 |
+| R-24 | 性能指标可比较 | 部分（基线+只读快路径+并行负例） | `scripts/bench-ipc.sh` 测空 syscall/通知/yield/RPC 分布吞吐，并新增 1 vs 4 独立 RPC 对的起跑门到退出聚合吞吐与观测 hart 位图；`docs/evidence/perf/ipc-parallel-baseline.md` 三次/配置显示四对吞吐仅约单对 1.05×/1.19×/1.10×（smp1/2/4 中位），未随核数扩展。 | 仅 QEMU 相对时基；共享 IPC/RPC 的全局锁/迁移瓶颈尚未优化，并行测量无亲和性、无硬件绝对性能或实时性结论。 |
 | R-25 | 性能优化前有依据、不改语义 | **已实现（QEMU，专项）** | 改动前先测同版 IPC 基线；只读核号/时基旁路全局锁（`trap_handler` 纯观察快路径），前后各 3 次：4 hart 空只读调用中位 1395→402 ns/op，1 hart 774→412，2 hart 823→360；完整回归/随机通过，详见 `docs/evidence/perf/ipc-fastpath.md`。 | 仅覆盖无共享状态的只读调用；IPC/通知/RPC/映射仍经全局锁，未证明其多核线性扩展；不以固定周期目标或硬实机性能签收。 |
 | R-26 | 证据等级真实 | 已实现/待强化 | 日志/追踪区分 E1/E2/E3；E3 明确缺失；每增量记录失败、限制与命令。 | 持续执行；未有目标硬件证据与独立复现者报告。 |
 | R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..45 号调用（45 为只读池占用快照 ACCOUNTING）与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |

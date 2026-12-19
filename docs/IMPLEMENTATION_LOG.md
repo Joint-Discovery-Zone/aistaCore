@@ -458,3 +458,10 @@
 ### 扩展 Round 54：占用快照合入后的全套复验
 
 - 在 `2af1ab9` 上实跑 `bash kernel/test-random.sh` rc=0（`RANDOM_SUITE_OK harts=[4 4]`）与 `bash scripts/regression.sh all` rc=0（smoke 含 ABI 检查、8 轮四核 stress、启动基准）。保存 `docs/evidence/g7/random-2af1ab9.out`、`docs/evidence/g7/regression-2af1ab9.log.gz`。仅测试证据与日志更新，不改变剩余门槛或签收状态。
+
+### 继续轮次：独立 RPC 对的并行可扩展性基线
+
+- 用户追问后恢复实际开发，直接读取任务书 G3–G7。先补 G6 第1步缺失的独立工作并行测量：新增仅基准构建使用的 `kernel/users/bench_parallel.rs`。每对为独立端点上的 U-mode 客户端与服务端，128 次同步 call/reply；分别用 1 对与 4 对（2/8 个任务）运行，每个客户端等待自己的 go 位，init 用 WAIT_MASK 累积 ready 位后释放共享起跑门，记录起跑至所有客户端/服务端退出的 QEMU 虚拟 ticks 与聚合 calls/sec。没有绑定 hart，明确输出每个客户端观测到的 caller/reply hart 位图，结果不能解释为纯硬件并行效率。
+- `aista_sdk.rs` 增 `Notification::wait_mask`，直接封装 `SYS_NOTIFY_WAIT_MASK`，只消费指定掩码；保留旧 `wait` 语义，不更改 ABI。新增高吞吐基准输出在基准构建门控。`scripts/bench-ipc.sh` 报告加入并行行及协议说明，原有默认报告路径未被覆盖，本次结果写 `docs/evidence/perf/ipc-parallel-baseline.md`。
+- 三次运行聚合吞吐（calls/sec；1对/4对）：`-smp1` 18194/18636、17700/19556、17202/18050（中位 17700/18636，约1.05×）；`-smp2` 17822/21283、16371/21171、17927/21135（中位 17822/21171，约1.19×）；`-smp4` 16786/18528、14922/16066、17362/20185（中位 16786/18528，约1.10×）。四对工作量是单对4×，但聚合吞吐近平台，未出现接近线性扩展；观测 caller/reply 位图在多核运行中覆盖 3 或15（所有 hart），说明任务真实跨核迁移。此结果支持“共享 IPC/RPC 路径存在全局串行化/迁移成本”的定位假设，但不把它单独当因果证明；尚未实现其后的细粒度锁优化，G6 不签收。
+- 验证：临时报告 `BENCH_RUNS=3 BENCH_HARTS="1 2 4" BENCH_REPORT=/tmp/... bash scripts/bench-ipc.sh` rc=0；随后发现并修复普通构建调用仅基准函数未加 cfg 的编译错误，最终 `bash scripts/regression.sh smoke` rc=0、`ABI_CHECK_OK syscalls=44 numbers=1..45 dispatch=44 errors=9`、`QEMU_SMOKE_OK harts=[1 2 4]`。

@@ -21,10 +21,10 @@ AISTA_BENCH_SUITE=1 bash "$repo/kernel/build-standalone.sh" >/dev/null
   echo "- qemu=$("$qemu" --version | head -1)"
   echo '- environment: QEMU virt, 128 MiB, RISC-V timebase 10 MHz (100 ns/tick)'
   echo '- clock: monotonic `SYS_RDTIME` virtual ticks, not host wall-clock or real hardware cycles'
-  echo '- samples: empty syscall / immediate notification pair / uncontended yield: 4096 loops per run; call/reply: 256 per-call latency samples per run'
+  echo '- samples: empty syscall / immediate notification pair / uncontended yield: 4096 loops per run; call/reply: 256 per-call latency samples per run; parallel RPC: one and four independent client/server pairs, 128 calls per client, from a shared start barrier'
   echo "- repetitions: $runs per hart count; hart counts: $harts_list"
   echo '- `mticks_per_op` is milli-ticks/op (1000 ticks = 1 tick at this scale); `ns_per_op` converts ticks at 100 ns.'
-  echo '- call/reply `same_hart`/`cross_hart` classify the server reply hart against the caller hart before each call; placement is scheduler-observed, not pinned.'
+  echo '- call/reply `same_hart`/`cross_hart` classify the server reply hart against the caller hart before each call; placement is scheduler-observed, not pinned; parallel `*_hart_mask` records every hart actually observed and `span_ticks` covers barrier release through all exits (one QEMU timebase, scheduler-dependent).'
   echo '- absolute values are QEMU-relative; no hardware performance claim is made.'
   for harts in $harts_list; do
     for i in $(seq 1 "$runs"); do
@@ -37,7 +37,7 @@ AISTA_BENCH_SUITE=1 bash "$repo/kernel/build-standalone.sh" >/dev/null
       echo
       echo "## smp=$harts run=$i"
       echo '```text'
-      grep -a '^BENCH ' "$log" | tr -d '\r'
+      grep -a -E '^BENCH(_PARALLEL)? ' "$log" | tr -d '\r'
       echo '```'
     done
   done

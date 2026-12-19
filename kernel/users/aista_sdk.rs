@@ -341,6 +341,14 @@ impl Notification {
         result(rc).map(|_| word & bits)
     }
 
+    /// Block until any bit in `mask` is available and consume only those bits.
+    /// Unlike `wait`, unrelated notification bits remain pending for other waiters.
+    pub fn wait_mask(&self, mask: u64) -> Result<u64> {
+        let mut word = 0u64;
+        let rc = raw(SYS_NOTIFY_WAIT_MASK, self.cap.raw, &mut word as *mut u64 as usize, mask as usize, 0);
+        result(rc).map(|_| word & mask)
+    }
+
     pub fn close(self) {
         self.cap.close()
     }

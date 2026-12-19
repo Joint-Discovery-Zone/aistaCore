@@ -44,6 +44,8 @@ static BLOB_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blo
 static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_client.bin"));
 #[cfg(aista_bench_suite)]
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
+#[cfg(aista_bench_suite)]
+static BENCH_PARALLEL_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_parallel.bin"));
 static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
 static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
 static CAP_CHURN_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_churn.bin"));
@@ -1771,6 +1773,63 @@ fn test_cap_slot_exhaustion_rolls_back() {
 }
 
 #[cfg(aista_bench_suite)]
+fn run_parallel_case(workers: usize) {
+    let mut endpoints = [0usize; 4];
+    let mut sends = [0usize; 4];
+    let mut clients = [(0usize, 0usize); 4];
+    let mut servers = [(0usize, 0usize); 4];
+    let ready = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "parallel ready notify");
+    let go = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "parallel go notify");
+    for i in 0..workers {
+        let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "parallel endpoint");
+        endpoints[i] = ep;
+        let (sas, st) = load_task(BENCH_PARALLEL_IMG, 16);
+        servers[i] = (sas, st);
+        expect_eq(syscall(SYS_CAP_GRANT, st, 0, ep, RIGHT_RECV), 0, "parallel server recv cap");
+        sends[i] = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "parallel client send cap");
+        let (cas, ct) = load_task(BENCH_PARALLEL_IMG, i);
+        clients[i] = (cas, ct);
+        expect_eq(syscall(SYS_CAP_GRANT, ct, 0, sends[i], RIGHT_SEND), 0, "parallel client send grant");
+        expect_eq(syscall(SYS_CAP_GRANT, ct, 1, go, RIGHT_NOTIFY | RIGHT_WAIT), 1, "parallel client go grant");
+        expect_eq(syscall(SYS_CAP_GRANT, ct, 2, ready, RIGHT_NOTIFY), 2, "parallel client ready grant");
+    }
+    for i in 0..workers { start_task(servers[i].1, "parallel server start"); }
+    for i in 0..workers { start_task(clients[i].1, "parallel client start"); }
+    let mask = (1u64 << workers) - 1;
+    let mut seen = 0u64;
+    while seen != mask {
+        let mut ready_word = 0u64;
+        expect_eq(syscall(SYS_NOTIFY_WAIT_MASK, ready, &mut ready_word as *mut u64 as usize, mask as usize, 0), 0, "parallel ready barrier");
+        seen |= ready_word & mask;
+    }
+    let start = syscall(SYS_RDTIME, 0, 0, 0, 0) as u64;
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, go, mask as usize, 0, 0), 0, "parallel go signal");
+    for i in 0..workers { if wait_status(clients[i].1) != 0 { fail("parallel client workflow"); } }
+    for i in 0..workers { if wait_status(servers[i].1) != 0 { fail("parallel server shutdown"); } }
+    let elapsed = (syscall(SYS_RDTIME, 0, 0, 0, 0) as u64).wrapping_sub(start);
+    log("BENCH_PARALLEL workers="); log_dec(workers);
+    log(" calls="); log_dec(workers * 128);
+    log(" span_ticks="); log_dec(elapsed as usize);
+    log(" calls_per_sec="); log_dec((workers as u128 * 128 * 10_000_000 / elapsed.max(1) as u128) as usize);
+    log("\n");
+    for i in 0..workers {
+        cleanup_task(clients[i].1, clients[i].0);
+        cleanup_task(servers[i].1, servers[i].0);
+        delete_cap(sends[i], "delete parallel send cap");
+        delete_cap(endpoints[i], "delete parallel endpoint cap");
+    }
+    delete_cap(go, "delete parallel go notify");
+    delete_cap(ready, "delete parallel ready notify");
+}
+
+#[cfg(aista_bench_suite)]
+fn test_user_benchmark_parallel() {
+    run_parallel_case(1);
+    run_parallel_case(4);
+    log("aista: bench-parallel-done\n");
+}
+
+#[cfg(aista_bench_suite)]
 fn test_user_benchmark_ipc() {
     let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "bench ipc endpoint");
     let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "bench notify");
@@ -1837,6 +1896,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_randomized_syscall_storm();
     #[cfg(aista_bench_suite)]
     test_user_benchmark_ipc();
+    #[cfg(aista_bench_suite)]
+    test_user_benchmark_parallel();
 
     log("init: all checks passed\n");
     exit(0)
