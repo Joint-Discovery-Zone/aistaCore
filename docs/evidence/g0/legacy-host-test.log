@@ -1,0 +1,14 @@
+   Compiling aistacore v0.1.0 (/home/aistaCore)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
+     Running unittests src/lib.rs (target/debug/build/aistacore/3ae71ca0de3b2bc1/out/aistacore-3ae71ca0de3b2bc1)
+
+running 6 tests
+test host::tests::cross_task_access_and_retirement ... ok
+test host::tests::send_and_receive_roundtrip ... ok
+test host::tests::foreign_handles_are_rejected_without_consuming_the_message ... ok
+test kernel::tests::bounded_rights_and_one_way_transfer ... ok
+test kernel::tests::rejection_does_not_mutate_the_message_or_limits ... ok
+test kernel::tests::tasks_and_tables_are_fresh_and_one_shot ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
