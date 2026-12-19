@@ -32,7 +32,7 @@
 |---:|---|---|---|
 | 1 | LOG | ptr,len | 校验后向串口输出，len≤512 |
 | 2 | EXIT | code | 记录状态并终止任务 |
-| 3 | YIELD | — | 当前 Running→Ready 后重调度 |
+| 3 | YIELD | — | 当前 Running→Ready 后重调度，恢复时返回 0（陷阱路径须写回 Ready 任务结果） |
 | 4 | ENDPOINT | auth | 新端点 SEND\|RECV cap |
 | 5 | DERIVE | old,rights | 同任务非空权限子集派生 |
 | 7 | SEND | ep,ptr | 发送 32B；可能阻塞或失败 |

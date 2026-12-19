@@ -658,6 +658,12 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
                 t.frame.sepc = incoming.sepc.wrapping_add(4);
                 if state == TaskState::Running {
                     t.frame.regs[10] = result as usize;
+                } else if state == TaskState::Ready {
+                    // YIELD marks the task Ready immediately; unlike blocking
+                    // calls there is no wake-up path that writes its return
+                    // value, so write it before handing the frame back later.
+                    t.frame.regs[10] = result as usize;
+                    if HART_CURRENT[hart] == cur { HART_CURRENT[hart] = NO_TASK; }
                 } else if HART_CURRENT[hart] == cur {
                     // Blocking/yielding syscall: resume after ecall on wake.
                     HART_CURRENT[hart] = NO_TASK;

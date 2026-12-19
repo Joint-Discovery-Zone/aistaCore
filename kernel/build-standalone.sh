@@ -35,7 +35,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 
 # Test payloads are built before init because init embeds their raw images.
 kernel_suite=()
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc migrator init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc migrator chaos init; do
   init_suite=()
   if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_uart_rx_suite)
@@ -49,6 +49,9 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
   fi
   if [ "$service" = init ] && [ "${AISTA_MIGRATE_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_migrate_suite)
+  fi
+  if [ "$service" = init ] && [ "${AISTA_RANDOM_SUITE:-0}" = 1 ]; then
+    init_suite+=(--cfg aista_random_suite)
   fi
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
     "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \

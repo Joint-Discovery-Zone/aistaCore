@@ -45,6 +45,7 @@ static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob
 #[cfg(aista_bench_suite)]
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
+static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1433,6 +1434,20 @@ fn test_sdk_kv_service_and_recovery() {
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 
+#[cfg(aista_random_suite)]
+fn test_randomized_syscall_storm() {
+    let mut tasks = [(0usize, 0usize); 4];
+    for slot in 0..4 {
+        tasks[slot] = load_task(CHAOS_IMG, 0x1357 + slot * 0x1021);
+        start_task(tasks[slot].1, "start deterministic syscall storm");
+    }
+    for slot in 0..4 {
+        if wait_status(tasks[slot].1) != 0 { fail("randomized syscall storm observed a bad reply/panic"); }
+        cleanup_task(tasks[slot].1, tasks[slot].0);
+    }
+    done("opt-in deterministic pseudo-random syscall storm completed without blocking or panic");
+}
+
 #[cfg(aista_migrate_suite)]
 fn test_cooperative_task_migration() {
     let mut tasks = [(0usize, 0usize); 4];
@@ -1723,6 +1738,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_injected_reply_receive_retry();
     #[cfg(aista_migrate_suite)]
     test_cooperative_task_migration();
+    #[cfg(aista_random_suite)]
+    test_randomized_syscall_storm();
     #[cfg(aista_bench_suite)]
     test_user_benchmark_ipc();
 

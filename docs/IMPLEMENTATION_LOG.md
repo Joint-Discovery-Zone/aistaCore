@@ -369,3 +369,9 @@
 
 - 新增 `docs/RELEASE_AUDIT.md`：以 `b506e8a` 为基线，汇总架构与交付边界、已实现机制、干净克隆实跑证据、G1/G3/G5/G6/G7 尚未满足的硬缺口与复现入口；结论明确“机制纵向切片通过、完整 v1.0 未签收”。没有把文档提交当作新测试运行。
 - 核对本地 git 状态干净、共 40 个本地提交、主线内核/U-mode 共约 7893 行；未推送远端，未改 KokoraCore。
+
+## 2026-12-19 — G1 伪随机系统调用风暴发现并修复 YIELD 返回契约
+
+- 新增 opt-in `kernel/users/chaos.rs` 与 `kernel/test-random.sh`（`AISTA_RANDOM_SUITE=1`，独立 `target/qemu-random`）：四个无能力任务各进行 4096 次 LCG 伪随机操作，随机选择 YIELD、只读 HARTID/RDTIME、100..599 未定义调用号（随机参数必须 `ERR_NOSYS`）、随机无效通知/映射/删除句柄（必须负错误、不得阻塞）。这是确定性伪随机系统调用/参数风暴的一个受限方向，不是全合法状态机 fuzz。
+- 初次实跑真实失败：四个任务均以 11 退出，即 `SYS_YIELD` 返回非 0。源码审计发现 `sys_yield` 将状态置 Ready 并返回 0，但 `trap_handler` 只对 Running 任务写回结果；YIELD 没有阻塞唤醒路径，因此恢复后寄存器 a0 仍是调用前参数。修复 `kernel/main.rs` trap 返回路径：对同步 syscall 后仍为 Ready 的任务同样写 `frame.regs[10]=result`，并清除该 hart 当前任务；不改变阻塞/唤醒路径。
+- 修复后 `QEMU_SMP_LIST='1 2 4' bash kernel/test-random.sh` rc=0，`RANDOM_SUITE_OK harts=[1 2 4]`；普通 `scripts/regression.sh smoke` rc=0，`QEMU_SMOKE_OK harts=[1 2 4]`，计数保持 `630/5/9/4`。证据 `docs/evidence/g1/qemu-random-syscall-storm-smp4.log` 与 `qemu-smoke-after-yield-return-fix.log`。G1 仍未关闭：随机风暴没有随机化合法能力/IPC/映射变更，也没有长期属性/ABA 模型验证。

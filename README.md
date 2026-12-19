@@ -36,7 +36,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 - U-mode 系统调用/RPC 微基准（`scripts/bench-ipc.sh`，经只读 `SYS_RDTIME` 读取 QEMU 虚拟时基）：`-smp 1/2/4` 各 3 次，空 `SYS_HARTID` 约 0.70–0.82 us（4 核含空闲核竞争时约 1.33–1.40 us）；同步 call/reply 每次 256 个样本的中位数约 418–456 ticks（约 41.8–45.6 us，按 100 ns/tick 换算），p95 约 528–1194 ticks、max 约 1271–7771 ticks，吞吐约 1.59–2.24 万次/秒。四核时空闲 hart 轮询使空系统调用成本上升，是后续全局锁竞争优化的基线线索；当前调度下 256 次调用仅 0–2 次由不同 hart 服务，尚不能给出纯跨核 IPC 或扩展性结论。原始 9 次运行及分布见 `docs/evidence/perf/ipc-baseline.md`；这些是 QEMU 相对数值，不是目标硬件性能。 首次针对空闲核锁竞争的三组退让实验未取得一致收益（广播 IPI 明显拖慢 4 核 RPC），未合并，详见 `docs/evidence/perf/idle-wait-experiment.md`。
 - 历史宿主消息模型 `cargo test --offline --features std --lib`：6 passed。该结果属于 E1 历史语义实验，不计入内核能力。
 
-独立 `bash kernel/test-fault.sh` 编译时仅对测试内核启用 `aista_fault_suite`，在 `-smp 1/2/4` 注入一次 `SYS_RECV_REPLY` 用户复制失败，断言返回 `ERR_FAULT` 后原调用仍在队列中、同槽重试得到原请求并只回复一次（`FAULT_SUITE_OK harts=[1 2 4]`）；普通内核不含该注入钩子。独立 `bash kernel/test-migrate.sh`（`AISTA_MIGRATE_SUITE=1`，默认 `-smp 4`）运行四个主动 yield 的探针，记录各任务实际执行的物理 hart 位图，要求四个 hart 全部被覆盖且至少两个任务跨 hart 执行；它观测当前无亲和性调度器下的协作式迁入，不是强制迁移或危险回收窗口测试。当前 `-smp 4` 串口包含故意负例的计数 `exited=630 faulted=5 killed=9 bad=4 harts_used=4 status=2`；故障与杀死是验收的一部分，脚本同时要求目标 init 输出、`init: all checks passed` 与 `exit task=0 code=0`。
+独立 `bash kernel/test-fault.sh` 编译时仅对测试内核启用 `aista_fault_suite`，在 `-smp 1/2/4` 注入一次 `SYS_RECV_REPLY` 用户复制失败，断言返回 `ERR_FAULT` 后原调用仍在队列中、同槽重试得到原请求并只回复一次（`FAULT_SUITE_OK harts=[1 2 4]`）；普通内核不含该注入钩子。独立 `bash kernel/test-migrate.sh`（`AISTA_MIGRATE_SUITE=1`，默认 `-smp 4`）运行四个主动 yield 的探针，记录各任务实际执行的物理 hart 位图，要求四个 hart 全部被覆盖且至少两个任务跨 hart 执行；它观测当前无亲和性调度器下的协作式迁入，不是强制迁移或危险回收窗口测试。独立 `bash kernel/test-random.sh`（`AISTA_RANDOM_SUITE=1`，默认 `-smp 4 4`）启动四个无能力任务，各执行 4096 次确定性伪随机选择：只读时钟/hart、YIELD，以及随机未知调用号和无效句柄上的预期失败；要求返回契约成立、绝不阻塞/panic、退出码为 0。当前 `-smp 4` 串口包含故意负例的计数 `exited=630 faulted=5 killed=9 bad=4 harts_used=4 status=2`；故障与杀死是验收的一部分，脚本同时要求目标 init 输出、`init: all checks passed` 与 `exit task=0 code=0`。
 
 G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。新增 `sdk::mem` 高层 Frame/AddressSpace：普通客户端把派生帧能力传给独立服务，双方各自映射同一物理页并原地校验/写回，再解除映射、回收页帧。用户态新增 `aista_sdk.rs` 的无 `std` 能力/同步 RPC/通知封装，以及只通过高层接口访问的固定容量 KV 资源服务和普通客户端；KV 服务在应用每次请求前同步调用独立审计服务并验证计数，证明服务之间通过真正 IPC 协作。带未完成调用的 KV 服务被杀死时客户端得到确定 `NoEntry`，随后经控制端点接收新实例的发送能力并继续工作，审计服务本身不重启。当前普通串口结束计数为 `exited=630 faulted=5 killed=9 bad=4`，均为测试套件内的正常负例。独立 `kernel/test-uart-rx.sh` 经串口 socket 向真实 16550 输入 `uart-rx:ping\n`，在 `-smp 1/2/4` 验证未来外部输入唤醒阻塞的 U-mode 驱动、回显和完整退出（日志见 `docs/evidence/g4/qemu-external-uart-rx.log`）；该套件编译时单独启用，不计入普通 smoke 计数。
 
@@ -55,7 +55,7 @@ G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/
 
 ## 当前限制（诚实范围）
 
-- **并发验收未关闭**：已实现同步代际跨 hart TLB shootdown、共享 AS 引用，以及 PROTECT/UNMAP/共享别名/活动 AS 生命周期/撤销的 QEMU 定向负例；已观测到主动 yield 任务在四个物理 hart 上迁移（仍缺强制迁移与危险回收窗口耦合覆盖）、仅有单点确定性故障注入、仍缺更强随机并发验证，不能把“压力通过”当作无竞态证明。
+- **并发验收未关闭**：已实现同步代际跨 hart TLB shootdown、共享 AS 引用，以及 PROTECT/UNMAP/共享别名/活动 AS 生命周期/撤销的 QEMU 定向负例；已观测到主动 yield 任务在四个物理 hart 上迁移（仍缺强制迁移与危险回收窗口耦合覆盖）、仅有单点确定性故障注入；新增只读/预期失败方向的小型伪随机系统调用风暴，但仍缺合法变更操作的随机并发/属性测试，不能把“压力通过”当作无竞态证明。
 - **性能门未关闭**：已建立 QEMU 内只读时基与空 syscall、通知、yield、call/reply 基线；尚无跨核专用负载的完整剖析，也没有带来一致收益并合入的快路径优化。E3 真实板卡数据未取得。
 - **内存来源仍是过渡实现**：用户态可取回已捐赠且仅剩所有权引用的页帧；对象存储、内核栈与消息缓冲仍是固定静态池，不是完整可替换用户供给内存服务；尚无由用户映射承载的超大消息传输对象。
 - **零拷贝边界**：共享方式是两个地址空间映射同一帧；它们是既定共享通道，不是内核替大消息复制队列做零拷贝。IPC 仍为 32 字节内联消息，Reply 与随消息能力有固定上限；不支持任意数量能力或通用 scatter/gather。
