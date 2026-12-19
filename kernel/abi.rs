@@ -71,6 +71,10 @@ pub const SYS_NOTIFY_SIGNAL: usize = 25;
 pub const SYS_NOTIFY_WAIT: usize = 26;
 pub const SYS_IRQ_CREATE: usize = 27;
 pub const SYS_NOTIFY_ACK: usize = 28;
+/// Wait for `a2` bits on a notification; `a3` is 0 (block) or 1 (poll).
+pub const SYS_NOTIFY_WAIT_MASK: usize = 29;
+/// Poll for any of `a2` bits, equivalent to WAIT_MASK with flags=1.
+pub const SYS_NOTIFY_POLL: usize = 30;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

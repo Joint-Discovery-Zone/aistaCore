@@ -57,3 +57,20 @@
 1. 为 shootdown 增加可观察的定向用户态 remap/权限降级负向测试与确定性调度钩子（G1 关闭条件）。
 2. 审计 IPC 路径并为 G2 设计一次性 Reply、能力传递与大消息共享描述。
 3. 延续持久追踪表，仅本地提交，不推送。
+
+
+## 2026-12-19 — G2 增量：通知掩码、轮询与多等待者（G2 未关闭）
+
+### 已完成
+- ABI 新增 `SYS_NOTIFY_WAIT_MASK=29`（a2=mask，a3=0 阻塞/1 非阻塞）与 `SYS_NOTIFY_POLL=30`（a2=mask，a3 必须为0）。
+- `Notification` 仍为单 word 位集；每个 `BlockedNotify` 任务保存独立 `wait_mask`。一次 signal 在 `KERNEL_LOCK` 内按等待队列顺序寻找 `word & wait_mask != 0` 的等待者，只向该等待者交付并清除交集位，再继续唤醒其他匹配者；不相交位保持 pending、不匹配的等待者留在队列。
+- 无效 mask=0、flags>1、POLL 非零保留参数返回 `ERR_INVAL`；无匹配位时阻塞入队或 POLL 返回 `ERR_AGAIN`。
+- 新用户 payload `kernel/users/notify_mask.rs`：两个已阻塞等待者分别请求 `0x3` 与 `0xc`，单次 signal `0xf` 必须各得交集并退出0。init 另验证部分消费、剩余位、POLL、保留位拒绝与多等待者。
+
+### 证据（E2）
+- `bash scripts/regression.sh smoke` 通过 `-smp 1/2/4`，`QEMU_SMOKE_OK harts=[1 2 4]`；日志 `docs/evidence/g2/qemu-smoke-notify-mask.log`。新增退出计数为 `exited=609`。
+- 未写/未验证：通知位宽超过当前 64 位 word 的 ABI 扩展、并发 signal/wait 高频压力、信号时 copy_to_user 失败唤醒其他等待者的专门用例。
+
+### 仍未完成
+- G2 其余：call/reply/reply_recv 或等价一次性 Reply、阻塞/非阻塞 send/recv 完整族、随消息能力传递及全有或全无回滚、大消息共享策略、单一来源 ABI 生成。
+- G1 目标测试与契约审计、G3–G7 均未关闭。下一步继续 G2 的调用/回复与能力传递，或先为通知新增路径补压力。

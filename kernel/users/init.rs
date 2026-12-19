@@ -26,6 +26,7 @@ static WAITER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/waiter.bi
 static SPINNER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/spinner.bin"));
 static ECHO_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/echo.bin"));
 static PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/probe.bin"));
+static NOTIFY_MASK_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/notify_mask.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -611,6 +612,67 @@ fn test_memory_and_reclaim() {
     done("memory, frames and task lifecycle reclaim");
 }
 
+fn test_notification_masks_and_multi_waiter() {
+    let n = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "mask notif create");
+    let mut word = 0u64;
+    expect_eq(
+        syscall(SYS_NOTIFY_SIGNAL, n, 0x3, 0, 0), 0, "signal mask bits");
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT_MASK, n, &mut word as *mut u64 as usize, 0, 1),
+        ERR_INVAL,
+        "zero waiter mask rejected",
+    );
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT_MASK, n, &mut word as *mut u64 as usize, 0x2, 1),
+        0,
+        "nonblocking masked wait consumes matching bits",
+    );
+    if word != 0x2 {
+        fail("masked wait returned wrong bits");
+    }
+    expect_eq(
+        syscall(SYS_NOTIFY_POLL, n, &mut word as *mut u64 as usize, 0x2, 0),
+        ERR_AGAIN,
+        "unrelated bits remain pending",
+    );
+    expect_eq(
+        syscall(SYS_NOTIFY_POLL, n, &mut word as *mut u64 as usize, 0x1, 1),
+        ERR_INVAL,
+        "poll flags reserved bits rejected",
+    );
+    expect_eq(
+        syscall(SYS_NOTIFY_WAIT_MASK, n, &mut word as *mut u64 as usize, 0x1, 2),
+        ERR_INVAL,
+        "blocking flags reserved bits rejected",
+    );
+    expect_eq(
+        syscall(SYS_NOTIFY_POLL, n, &mut word as *mut u64 as usize, 0x1, 0),
+        0,
+        "poll consumes remaining bit",
+    );
+    if word != 0x1 {
+        fail("poll returned wrong word");
+    }
+
+    // Two blocked waiters request disjoint masks. One signal carrying both
+    // masks must wake and satisfy both without losing either bit.
+    let w0 = load_task(NOTIFY_MASK_IMG, 0x3);
+    let w1 = load_task(NOTIFY_MASK_IMG, 0xc);
+    expect_eq(syscall(SYS_CAP_GRANT, w0.1, 0, n, RIGHT_WAIT), 0, "grant mask waiter 0");
+    expect_eq(syscall(SYS_CAP_GRANT, w1.1, 0, n, RIGHT_WAIT), 0, "grant mask waiter 1");
+    start_task(w0.1, "start mask waiter 0");
+    start_task(w1.1, "start mask waiter 1");
+    yield_times(80);
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n, 0xf, 0, 0), 0, "signal both masks");
+    if wait_status(w0.1) != 0 || wait_status(w1.1) != 0 {
+        fail("masked notification waiter status");
+    }
+    cleanup_task(w0.1, w0.0);
+    cleanup_task(w1.1, w1.0);
+    delete_cap(n, "delete mask notif");
+    done("notification masks, poll and multiple masked waiters");
+}
+
 fn test_irq_bookkeeping() {
     // QEMU virt UART0 is PLIC source 10. This checks allocation/exclusivity
     // and that the IRQ notification can be acknowledged; actual device
@@ -741,6 +803,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_memory_and_reclaim();
     test_cap_slot_exhaustion_rolls_back();
     test_irq_bookkeeping();
+    test_notification_masks_and_multi_waiter();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");

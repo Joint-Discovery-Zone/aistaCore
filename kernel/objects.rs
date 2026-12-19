@@ -105,6 +105,9 @@ pub struct Task {
     pub wait_msg: Message,
     pub exit_status: u64,
     pub kill_pending: bool,
+    /// Bit mask used only while BlockedNotify. Signal consumes only the
+    /// intersection of this mask with the notification's pending word.
+    pub wait_mask: u64,
 }
 
 pub const EMPTY_TASK: Task = Task {
@@ -119,6 +122,7 @@ pub const EMPTY_TASK: Task = Task {
     wait_msg: EMPTY_MSG,
     exit_status: 0,
     kill_pending: false,
+    wait_mask: 0,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -691,16 +695,33 @@ unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
     (*notification_ptr(nidx)).word |= bits;
     loop {
         let word = (*notification_ptr(nidx)).word;
-        if word == 0 {
+        // FIFO among waiters whose requested mask matches currently pending
+        // bits. A nonmatching waiter stays queued without losing its place.
+        let mut cursor = (*notification_ptr(nidx)).wait_q.head;
+        let mut selected = NO_OBJ;
+        while cursor != NO_OBJ {
+            let t = &*task_ptr(cursor as usize);
+            if t.wait_mask & word != 0 {
+                selected = cursor;
+                break;
+            }
+            cursor = t.wait_next;
+        }
+        if selected == NO_OBJ {
             break;
         }
-        let waiter = wq_pop(addr_of_mut!((*notification_ptr(nidx)).wait_q));
-        let Some(w) = waiter else { break };
+        let w = selected as usize;
         let ptr = match (*task_ptr(w)).state {
             TaskState::BlockedNotify { ptr, .. } => ptr,
             _ => panic!("notif waiter with bad state"),
         };
-        let data = word.to_ne_bytes();
+        let matched = word & (*task_ptr(w)).wait_mask;
+        let data = matched.to_ne_bytes();
+        wq_remove(
+            addr_of_mut!((*notification_ptr(nidx)).wait_q),
+            w,
+        );
+        (*task_ptr(w)).wait_mask = 0;
         let ok = task_root(w)
             .map(|r| copy_to_user(r, ptr, &data).is_ok())
             .unwrap_or(false);
@@ -709,7 +730,10 @@ unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
             let t = &mut *task_ptr(w);
             t.state = TaskState::Ready;
             t.frame.regs[10] = 0;
-            (*notification_ptr(nidx)).word = 0;
+            // Consume atomically under KERNEL_LOCK only the bits delivered to
+            // this waiter. Other matching waiters may consume the remainder
+            // in the same signal call; unrelated bits stay pending.
+            (*notification_ptr(nidx)).word &= !matched;
         } else {
             let t = &mut *task_ptr(w);
             t.state = TaskState::Running; // transient unowned task for fault cleanup
@@ -773,6 +797,7 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
         t.state = TaskState::Dead;
         t.exit_status = status;
         t.kill_pending = false;
+        t.wait_mask = 0;
         t.wait_next = NO_OBJ;
         t.wait_prev = NO_OBJ;
     }
@@ -1433,7 +1458,16 @@ unsafe fn sys_notify_signal(cur: usize, handle: usize, bits: usize) -> isize {
     0
 }
 
-unsafe fn sys_notify_wait(cur: usize, handle: usize, ptr: usize) -> isize {
+unsafe fn sys_notify_wait(
+    cur: usize,
+    handle: usize,
+    ptr: usize,
+    mask: u64,
+    flags: usize,
+) -> isize {
+    if mask == 0 || flags > 1 {
+        return ERR_INVAL;
+    }
     let cap = match lookup_rights(cur, handle, KIND_NOTIFICATION, RIGHT_WAIT as u32) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1443,18 +1477,22 @@ unsafe fn sys_notify_wait(cur: usize, handle: usize, ptr: usize) -> isize {
         return ERR_FAULT;
     }
     let n = cap.idx as usize;
-    let word = (*notification_ptr(n)).word;
+    let word = (*notification_ptr(n)).word & mask;
     if word != 0 {
         let data = word.to_ne_bytes();
         if copy_to_user(root, ptr, &data).is_err() {
             return ERR_FAULT;
         }
-        (*notification_ptr(n)).word = 0;
+        (*notification_ptr(n)).word &= !word;
         return 0;
+    }
+    if flags == 1 {
+        return ERR_AGAIN;
     }
     {
         let t = &mut *task_ptr(cur);
         t.state = TaskState::BlockedNotify { notif: n as u16, ptr };
+        t.wait_mask = mask;
     }
     wq_push(addr_of_mut!((*notification_ptr(n)).wait_q), cur);
     obj_ref_inc(KIND_NOTIFICATION, n);
@@ -1624,7 +1662,15 @@ pub unsafe fn sys_dispatch(
         SYS_TASK_KILL => sys_task_kill(cur, a0),
         SYS_NOTIFY_CREATE => sys_notify_create(cur, a0),
         SYS_NOTIFY_SIGNAL => sys_notify_signal(cur, a0, a1),
-        SYS_NOTIFY_WAIT => sys_notify_wait(cur, a0, a1),
+        SYS_NOTIFY_WAIT => sys_notify_wait(cur, a0, a1, u64::MAX, 0),
+        SYS_NOTIFY_WAIT_MASK => sys_notify_wait(cur, a0, a1, a2 as u64, a3),
+        SYS_NOTIFY_POLL => {
+            if a3 != 0 {
+                ERR_INVAL
+            } else {
+                sys_notify_wait(cur, a0, a1, a2 as u64, 1)
+            }
+        }
         SYS_IRQ_CREATE => sys_irq_create(cur, a0, a1),
         SYS_NOTIFY_ACK => sys_notify_ack(cur, a0),
         SYS_SEND => sys_send(cur, a0, a1),
