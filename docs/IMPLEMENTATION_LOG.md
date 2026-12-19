@@ -177,3 +177,25 @@
   `exited=618 faulted=4 killed=4 bad=3`（`bad` 是测试故意非零退出，不是测试失败）。
 - 这是单个失败原子性契约缺陷的修复与退出唤醒验证；全 syscall 审计、故障注入、重复随机压力及
   其他 G0–G7 门槛仍未完成。
+
+## 2026-12-19 — G3 增量：用户→内核帧捐赠复用；G1/IPC 负例去除固定 yield 竞态
+
+- 新 syscall 36 `SYS_FRAME_DONATE`。帧能力新增显式 `RIGHT_DONATE=1<<17`（与读/写/执行保护位
+  独立）；`sys_frame_donate` 要求合法 KIND_FRAME 且持此权限。`memory::bank_frame` 只在
+  `PAGE_REFS==1`（没有派生能力、没有页表映射）时成功，失败返回 ERR_BUSY 且原句柄仍可用。
+- 成功捐赠时原来由能力持有的唯一引用直接转为内核 `FRAME_BANK` 的引用，不执行减引用；句柄清除
+  并递增槽 stamp，因此旧句柄立即 ERR_BADF。引用仍被映射/别名持有则绝不允许进入 bank，避免
+  回收后再分配导致同一物理页出现两个不相关所有者。
+- `alloc_frame_page` 优先消费 bank 中帧，清除 banked 标志、递增物理页 generation 并清零整页
+  后才交给新能力；只有 bank 空时才分配原始 ARENA。内核内仍以静态 ARENA 作为后备，故 G3 的
+  “页帧由用户管理”只完成了捐赠/重用增量，不宣称完全替换。
+- 用户测试 `test_frame_donation_and_reuse`：写帧→派生 DONATE 别名→原句柄捐赠应 ERR_BUSY→
+  原句柄仍可写→删除别名→捐赠成功→旧句柄 FRAME_WRITE 应 ERR_BADF→32 轮新所有者写帧并再次
+  捐赠。编译期/运行期确认 bank 帧只以 refs=1 进入，frame_ref_dec 拒绝误减 bank 引用。
+- 回归暴露出取消测试的调度假设错误：`init` 在启动 caller/server 后只 yield 100 次便杀 caller；
+  在 -smp4 某次运行中 caller 尚未入队 CALL，被杀后 server 在 gate 后永远等 Recv。改为确定性
+  握手：server 先 RECV_REPLY 获得调用（证明调用已排队/调用者阻塞），再通知 init 位 1；init
+  收到后才杀 caller，然后 signal 位 2；server 再 REPLY 必须返回 ERR_NOENT。gate 授权相应改为
+  RIGHT_WAIT|RIGHT_NOTIFY，去掉了该窗口的 sleep/yield 猜测。
+- 修复后连续两轮完整 smoke 均通过 -smp1/2/4，`QEMU_SMOKE_OK harts=[1 2 4]`；证据
+  `docs/evidence/g3/qemu-smoke-frame-donation.log`。计数仍 `exited=618 faulted=4 killed=4 bad=3`。

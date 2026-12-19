@@ -26,6 +26,7 @@ pub const RIGHT_ALLOC_TASK: usize = 1 << 13;
 pub const RIGHT_ALLOC_FRAME: usize = 1 << 14;
 pub const RIGHT_ALLOC_IPC: usize = 1 << 15;
 pub const RIGHT_ALLOC_IRQ: usize = 1 << 16;
+pub const RIGHT_DONATE: usize = 1 << 17;
 
 /// All administrative rights carried by the bootstrap authority capability.
 pub const RIGHT_AUTH_ALL: usize = RIGHT_ALLOC_AS
@@ -87,6 +88,7 @@ pub const SYS_RECV_REPLY: usize = 32;
 pub const SYS_REPLY: usize = 33;
 pub const SYS_CAP_SEND: usize = 34;
 pub const SYS_RECV_CAPS: usize = 35;
+pub const SYS_FRAME_DONATE: usize = 36;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

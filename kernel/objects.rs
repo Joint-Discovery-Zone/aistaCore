@@ -587,7 +587,7 @@ fn allowed_rights(kind: u8) -> Option<u32> {
         KIND_NOTIFICATION => (RIGHT_NOTIFY | RIGHT_WAIT) as u32,
         KIND_AS => (RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT) as u32,
         KIND_TASK => (RIGHT_TCTL | RIGHT_GRANT) as u32,
-        KIND_FRAME => (PROT_READ | PROT_WRITE | PROT_EXEC) as u32,
+        KIND_FRAME => (PROT_READ | PROT_WRITE | PROT_EXEC | RIGHT_DONATE) as u32,
         // Reply capabilities are non-derivable and non-grantable.
         KIND_REPLY => 0,
         _ => return None,
@@ -1329,7 +1329,7 @@ unsafe fn sys_frame_alloc(cur: usize, auth_handle: usize) -> isize {
         KIND_FRAME,
         ppn,
         PAGE_GEN[ppn],
-        (PROT_READ | PROT_WRITE | PROT_EXEC) as u32,
+        (PROT_READ | PROT_WRITE | PROT_EXEC | RIGHT_DONATE) as u32,
         NO_PARENT,
         false,
     );
@@ -1337,6 +1337,28 @@ unsafe fn sys_frame_alloc(cur: usize, auth_handle: usize) -> isize {
         obj_ref_dec(KIND_FRAME, ppn);
     }
     slot
+}
+
+unsafe fn sys_frame_donate(cur: usize, frame_handle: usize) -> isize {
+    let cap = match lookup_rights(cur, frame_handle, KIND_FRAME, RIGHT_DONATE as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let ppn = cap.idx as usize;
+    if !crate::memory::bank_frame(ppn) {
+        return ERR_BUSY;
+    }
+    // The reference formerly owned by this capability is now the bank's
+    // reference. Do not decrement it: clear the handle and advance its stamp.
+    let c = {
+        let t = &mut *task_ptr(cur);
+        let c = t.caps[frame_handle];
+        t.caps[frame_handle] = EMPTY_CAP;
+        bump_stamp(cur, frame_handle);
+        c
+    };
+    let _ = c;
+    0
 }
 
 unsafe fn sys_frame_write(
@@ -2249,6 +2271,7 @@ pub unsafe fn sys_dispatch(
         SYS_AS_CREATE => sys_as_create(cur, a0),
         SYS_FRAME_ALLOC => sys_frame_alloc(cur, a0),
         SYS_FRAME_WRITE => sys_frame_write(cur, a0, a1, a2, a3),
+        SYS_FRAME_DONATE => sys_frame_donate(cur, a0),
         SYS_MAP => sys_map(cur, hart, a0, a1, a2, a3),
         SYS_UNMAP => sys_unmap(cur, hart, a0, a1),
         SYS_PROTECT => sys_protect(cur, hart, a0, a1, a2),

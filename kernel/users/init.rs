@@ -774,15 +774,20 @@ fn test_call_and_one_shot_reply() {
     let server = load_task(REPLIER_IMG, 2);
     expect_eq(syscall(SYS_CAP_GRANT, client.1, 0, ep, RIGHT_SEND), 0, "grant caller send");
     expect_eq(syscall(SYS_CAP_GRANT, server.1, 0, ep, RIGHT_RECV), 0, "grant cancel server recv");
-    expect_eq(syscall(SYS_CAP_GRANT, server.1, 1, gate, RIGHT_WAIT), 1, "grant cancel gate returns installed slot");
+    expect_eq(syscall(SYS_CAP_GRANT, server.1, 1, gate, RIGHT_WAIT | RIGHT_NOTIFY), 1, "grant cancel gate returns installed slot");
     start_task(client.1, "start blocking caller");
     start_task(server.1, "start cancel server");
-    yield_times(100);
+    // The server signals only after receiving the queued CALL. This removes
+    // the former sleep/guess race where init could kill a caller that had not
+    // yet entered the kernel on a busy hart.
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait server received queued call");
+    if word != 1 { fail("cancel server receive witness"); }
     expect_eq(syscall(SYS_TASK_KILL, client.1, 0, 0, 0), 0, "kill blocked caller");
     if wait_status(client.1) != (2u64 << STATUS_KIND_SHIFT) {
         fail("killed caller status is not KILLED");
     }
-    expect_eq(syscall(SYS_NOTIFY_SIGNAL, gate, 1, 0, 0), 0, "release cancel server");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, gate, 2, 0, 0), 0, "release cancel server");
     if wait_status(server.1) != 0 {
         fail("server reply after caller death did not consume with ERR_NOENT");
     }
@@ -998,6 +1003,31 @@ fn test_task_wait_cycle_rejected() {
     done("task wait cycle rejected with ERR_BUSY and first waiter wakes with normal exit status");
 }
 
+fn test_frame_donation_and_reuse() {
+    let f = must(syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0), "frame alloc for donation");
+    let marker = 0x1122_3344_5566_7788u64;
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "write before donation");
+    // A derived cap still aliases the frame: transferring only the original
+    // handle must fail without consuming it.
+    let alias = must(syscall(SYS_DERIVE, f, RIGHT_DONATE, 0, 0), "derive donate alias");
+    expect_eq(syscall(SYS_FRAME_DONATE, f, 0, 0, 0), ERR_BUSY, "reject donation while alias exists");
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "failed donation preserves handle");
+    delete_cap(alias, "delete donate alias");
+    expect_eq(syscall(SYS_FRAME_DONATE, f, 0, 0, 0), 0, "donate sole frame handle");
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), ERR_BADF, "donated handle must be invalid");
+    // Its slot is already empty; deleting again would be BADF by contract.
+    // Repeated alloc/donate illustrates that the new owner can itself return
+    // resources to the kernel bank without any kernel direct allocation call.
+    for _ in 0..32 {
+        let fresh = must(syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0), "alloc from donated bank");
+        let value = 0xaabb_ccdd_eeff_0011u64;
+        expect_eq(syscall(SYS_FRAME_WRITE, fresh, &value as *const u64 as usize, 8, 0), 0, "new owner writes donated frame");
+        expect_eq(syscall(SYS_FRAME_DONATE, fresh, 0, 0, 0), 0, "re-donate frame");
+        // Re-donation already cleared the slot; the next alloc reuses it.
+    }
+    done("user frame donation transfers sole ownership, rejects aliases and feeds reusable frame bank");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1108,6 +1138,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_targeted_stale_tlb();
     test_shared_frame_independent_spaces();
     test_task_wait_cycle_rejected();
+    test_frame_donation_and_reuse();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");

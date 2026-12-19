@@ -34,6 +34,9 @@ static mut ARENA: Arena = Arena([0; ARENA_PAGES * PAGE_SIZE]);
 pub static mut PAGE_USED: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_IS_FRAME: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_REFS: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
+/// Frames whose sole reference has been transferred from a user capability
+/// into the kernel's bounded reuse bank. Never contains mapped or aliased frames.
+static mut FRAME_BANK: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_GEN: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
 
 /// Kernel-only idle page table. It is never freed and has no user mappings.
@@ -102,6 +105,18 @@ pub fn raw_free(ppn: usize) {
 /// Allocate a Frame page with its first reference owned by the new cap.
 pub fn alloc_frame_page() -> Option<usize> {
     unsafe {
+        // User-donated frames are consumed before kernel-owned arena pages.
+        for i in 0..ARENA_PAGES {
+            if FRAME_BANK[i] {
+                if !PAGE_USED[i] || !PAGE_IS_FRAME[i] || PAGE_REFS[i] != 1 {
+                    panic!("alloc_frame_page: bad banked frame");
+                }
+                FRAME_BANK[i] = false;
+                PAGE_GEN[i] = next_generation(PAGE_GEN[i]);
+                zero_page(i);
+                return Some(i);
+            }
+        }
         for i in 0..ARENA_PAGES {
             if !PAGE_USED[i] {
                 PAGE_USED[i] = true;
@@ -116,6 +131,19 @@ pub fn alloc_frame_page() -> Option<usize> {
     None
 }
 
+/// Transfer a sole frame reference into the kernel reuse bank. Fails when
+/// another cap or any mapping still aliases the physical page.
+pub fn bank_frame(ppn: usize) -> bool {
+    unsafe {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn]
+            || PAGE_REFS[ppn] != 1 || FRAME_BANK[ppn] {
+            return false;
+        }
+        FRAME_BANK[ppn] = true;
+        true
+    }
+}
+
 pub fn frame_ref_inc(ppn: usize) {
     unsafe {
         if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn] {
@@ -128,7 +156,7 @@ pub fn frame_ref_inc(ppn: usize) {
 /// Drop one Frame reference. The page returns to the allocator at zero.
 pub fn frame_ref_dec(ppn: usize) {
     unsafe {
-        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn] {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn] || FRAME_BANK[ppn] {
             panic!("frame_ref_dec: bad frame");
         }
         PAGE_REFS[ppn] -= 1;

@@ -26,19 +26,6 @@ const REPLY_MAGIC: u64 = 0x5245_504c_594f_4b31;
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn service_main(arg: usize) -> ! {
-    if arg == 2 {
-        let mut word = 0u64;
-        if syscall(
-            SYS_NOTIFY_WAIT,
-            1,
-            &mut word as *mut u64 as usize,
-            0,
-            0,
-        ) != 0
-        {
-            exit(7);
-        }
-    }
     let mut request = [0u64; 4];
     let rc = syscall(
         SYS_RECV_REPLY,
@@ -60,6 +47,14 @@ pub extern "C" fn service_main(arg: usize) -> ! {
     }
     let reply = rc as usize;
     if arg == 2 {
+        // Receiving the call is proof that the caller's request was queued
+        // (and caller is blocked). Tell init using bit 1, then wait until it
+        // has killed the caller (bit 2) before attempting the reply.
+        if syscall(SYS_NOTIFY_SIGNAL, 1, 1, 0, 0) != 0 { exit(7); }
+        let mut word = 0u64;
+        if syscall(SYS_NOTIFY_WAIT, 1, &mut word as *mut u64 as usize, 2, 0) != 0 || word != 2 {
+            exit(11);
+        }
         let mut answer = [0u64; 4];
         // The caller was killed after queueing this call. The Reply
         // capability is still delivered so the server can observe failure,
