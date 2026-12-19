@@ -346,3 +346,9 @@
 
 - 整篇替换 `docs/MICROKERNEL.md` 的早期 0.3 描述：旧文仍称无共享内存/Reply/能力传递/通知掩码/MMIO/RDTIME、仅 28 个调用且 AS 独占；这些已与当前实现不符。新文对应当前主线 `kernel/`，列静态资源上限、用户帧供给与内核 BSS 的边界、Sv39 帧/AS 引用与代际 shootdown、能力来源戳/撤销/8 类对象与等待状态、1–40 调用号和权限语义、调度/PLIC/UART/服务/SDK，以及未完成的强制迁移/系统化故障注入/性能与 E3/G7 最终验收。
 - 对照 `kernel/abi.rs` 核对全部调用号和 RIGHT 位，对照 `kernel/objects.rs` 核对新接口参数及 `TaskState` 实际枚举，删去误列的状态名。明确 `kernel/abi.rs` 是机器可读权威；文档为 2026-12-19 中期摘要，不是逐错误矩阵或 ABI 冻结承诺。没有修改代码或新增测试结果，保留此前实跑证据引用。
+
+## 2026-12-19 — G1 定向任务迁移观测（opt-in）
+
+- 当前调度器无亲和性或显式迁移 syscall；新增 `kernel/users/migrator.rs` 协作式探针：循环 `SYS_HARTID` 与 `SYS_YIELD`，退出状态为实际执行过的物理 hart 位图。仅 `AISTA_MIGRATE_SUITE=1` 时 init 调用 `test_cooperative_task_migration`：启动四个各 yield 20,000 次的独立任务，汇总退出位图，要求覆盖四个物理 hart 且至少两个任务跨 hart。
+- `kernel/test-migrate.sh` 默认 `-smp 4` 构建到独立 `target/qemu-migrate`，断言目标 init 语句、all checks passed、AISTA_DONE。普通 smoke 计数未变：`exited=630 faulted=5 killed=9 bad=4`。首版要求每个任务都跨 hart 的断言真实失败（位图为 12、12、2、11），因此没有美化；最终断言只发布可重复观测的聚合性质：同一条件下连续 5 次通过，`MIGRATE_SUITE_OK harts=[4 4 4 4 4]`。证据串口 `docs/evidence/g1/qemu-cooperative-migration-smp4.log`（末次运行，位图为 7、13、2、5），普通回归 `docs/evidence/g1/qemu-smoke-after-migrate-suite.log`（1/2/4 通过）。
+- 这是自然调度下实际发生迁入的 E2 观测，不是强制迁移功能、优先级/负载策略或“迁移与危险回收并发”的定向证明；G1 仍不关闭。

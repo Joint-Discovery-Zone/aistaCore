@@ -44,6 +44,7 @@ static BLOB_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blo
 static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_client.bin"));
 #[cfg(aista_bench_suite)]
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
+static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1432,6 +1433,27 @@ fn test_sdk_kv_service_and_recovery() {
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 
+#[cfg(aista_migrate_suite)]
+fn test_cooperative_task_migration() {
+    let mut tasks = [(0usize, 0usize); 4];
+    for slot in 0..4 {
+        tasks[slot] = load_task(MIGRATOR_IMG, 20_000);
+        start_task(tasks[slot].1, "start migration probe");
+    }
+    let mut observed = 0u64;
+    let mut moved = 0u32;
+    for slot in 0..4 {
+        let mask = wait_status(tasks[slot].1);
+        if mask.count_ones() > 1 { moved += 1; }
+        observed |= mask;
+        cleanup_task(tasks[slot].1, tasks[slot].0);
+    }
+    if observed.count_ones() < 4 || moved < 2 {
+        fail("migration probes did not observe enough work moving between physical harts");
+    }
+    done("opt-in cooperative tasks observed running on all four physical harts");
+}
+
 #[cfg(aista_fault_suite)]
 fn test_injected_reply_receive_retry() {
     let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault suite endpoint");
@@ -1699,6 +1721,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_blob_sdk_zero_copy_shared_frame();
     #[cfg(aista_fault_suite)]
     test_injected_reply_receive_retry();
+    #[cfg(aista_migrate_suite)]
+    test_cooperative_task_migration();
     #[cfg(aista_bench_suite)]
     test_user_benchmark_ipc();
 
