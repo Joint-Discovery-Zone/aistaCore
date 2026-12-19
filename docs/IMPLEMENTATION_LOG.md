@@ -418,3 +418,9 @@
 - 先以 `BENCH_RUNS=3 bash scripts/bench-ipc.sh` 测改动前基线并保留 `docs/evidence/perf/ipc-before-fastpath.md`。`SYS_HARTID`/`SYS_RDTIME` 只读取调用 hart 或单调时间 CSR，不修改共享内核对象；`trap_handler` 对这两个 U-mode ecall 直接完成并推进 `sepc`，不取得全局对象锁。其余系统调用、定时/IPI 抢占和杀死观察路径未变。
 - 改动后复测 `docs/evidence/perf/ipc-after-fastpath.md`：空心调用中位 1 hart 774→412 ns/op、2 hart 823→360、4 hart 1395→402（各 3 次，QEMU 虚拟时基，只对本次对照成立）。4 hart 的只读调用不再比单核更慢，但通知、RPC 等共享路径仍经全局锁，未做或未宣称全面可扩展性/硬件验证。
 - `QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0（smoke 1/2/4、stress 8/8、boot 7 样本）。总结 `docs/evidence/perf/ipc-fastpath.md`；R-25 记录为 QEMU 专项已验证并保留剩余瓶颈。
+
+### Round 39：发布审计同步至 7b5b8cc，明确 QEMU 已完成边界与未签收缺口
+
+- 以最新 `main` `7b5b8cc` 刷新 `docs/RELEASE_AUDIT.md` 和需求门禁表：撤销过时的“未推送、R-10/R-11 无代次、无性能收益优化”表述；记录 64 位标签句柄、`SYS_CAP_SEND_TAGGED=42`、SDK 迁移和只读快路径的实际状态。
+- 当前证据：`bash scripts/regression.sh all` rc=0（smoke 1/2/4、stress 8/8、boot 7 样本）；`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0，原始输出保存于 `docs/evidence/g7/random-7b5b8cc.out`，回归日志保存于 `docs/evidence/g7/regression-7b5b8cc.log.gz`。此前独立干净克隆的专项/回归证据保持历史基线标注，不伪装成本次结果。
+- 结论不升级为完整 v1.0：G3 仍是用户页帧供给而非全部内核对象可替换分配；G6 只读调用优化不证明共享 IPC 可扩展；R-16 调度策略接口未实现，G1 强制迁移/全路径故障注入与 ABI 状态机/漂移契约仍未收口。真实硬件 E3 归 2.0，不阻塞本范围但也不得声称已验证。
