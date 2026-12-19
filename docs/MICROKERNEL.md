@@ -1,133 +1,80 @@
-# aistaCore RV64 微内核：设计与实现
+# aistaCore RV64 微内核：设计与 ABI
 
-本文描述 `kernel/` 中可启动的 aistaCore 0.3 机制内核。它在 QEMU `riscv64 virt` 上由 OpenSBI 以 S-mode 引导，最多使用 4 个 hart，提供 Sv39 地址空间、物理帧、任务与抢占调度、同步 IPC、通知、外部中断委托及可撤销能力。内核约有 2800 行 `#![no_std]` Rust（`main.rs`、`memory.rs`、`objects.rs`）外加 ABI、陷阱汇编与构建脚本，无分配器、无 libc、无外部 crate。
+本文件对应当前主线 `kernel/`（2026-12-19 中期复核，提交 `aceb1ff` 之后未改变 ABI）。它不再描述早期 0.3 快照。唯一机器可读的调用号/权限/错误值来源是 `kernel/abi.rs`；实现位于 `main.rs`（启动/陷阱/调度/TLB）、`memory.rs`（Sv39/帧/复制）、`objects.rs`（能力/对象/IPC）；SDK 在 `users/aista_sdk.rs`。
 
-## 1. 边界：只保留不能移出内核的机制
+## 1. 边界与资源
 
-| 留在内核 | 原因 |
-|---|---|
-| 物理帧分配/回收、Sv39 页表、用户指针校验与复制 | 只有 S-mode 能安全地变更页表并强制隔离 |
-| 陷阱/中断入口、每 hart 状态、上下文切换、抢占与 IPI | 需要特权 CSR 与硬件中断能力 |
-| 任务状态机、TCB、等待/杀死/退出 | 需要原子地跨 hart 串行化共享内核状态 |
-| 端点、通知、等待队列 | 阻塞/唤醒必须与调度和退出清理原子配合 |
-| 能力表、派生/授予/删除/级联撤销 | 权限检查必须位于每次操作的必经路径 |
-| PLIC claim/complete 与中断通知位投递 | 设备中断必须先从 S-mode 安全入口路由 |
+- S-mode 只保留不能安全移出的机制：启动/每 hart 陷阱栈与计时器、SBI、Sv39 页表/页帧/拷贝校验、TCB/调度/同步 TLB shootdown、能力表/对象状态机、端点/通知/Reply、PLIC claim/complete 与中断通知。内核不解析 ELF、无文件系统/网络/POSIX/设备业务驱动。
+- U-mode `init` 选择装载布局并启动其他镜像；真实 U-mode UART 驱动/服务/客户端通过同一 syscall/SDK 路径运行。普通内核只嵌入 init；没有通用动态加载器或内核模块 ABI。
+- 编译期上限（`objects.rs`）：`MAX_HARTS=4`，每 hart 16 KiB 陷阱栈；`MAX_TASKS=16`、`MAX_CAPS=64`、`MAX_ENDPOINTS=32`、`MAX_NOTIFICATIONS=32`、`MAX_AS=24`、`MAX_REPLIES=32`、`MAX_MMIO=16`、`MSG_DEPTH=2`、`MAX_MSG_CAPS=2`；普通内联消息 32B。用户页帧来自 `ARENA_PAGES=512`（2 MiB）静态池，页表原页也出自此池。TCB/端点/通知/AS 描述符、内核栈、消息槽是静态 BSS，不是用户供给内存；不要把帧捐赠 bank 解读为整个内核可替换分配器。
+- 全局 `KERNEL_LOCK` 串行化所有共享内核状态；用户任务在锁外并行，最多四 hart。这是正确性过渡方案，不是可扩展性结论。
 
-以下内容**明确由 U-mode 承担**，不在内核：程序装载和内存布局选择（内核不解析 ELF、不预留用户栈地址）、启动策略、设备驱动和 PLIC ack 策略、服务发现/消息路由、进程管理器、文件系统、网络、Shell。内核只嵌入初始 `init.bin`；`init` 自己组合 AS、帧、能力并把其他五个镜像载入。
+## 2. 地址空间、页帧与同步 TLB
 
-这不是可扩展的多核研究原型：所有内核共享状态仍由一把自旋锁保护，用户任务在锁外并行；调度、回收和撤销正确性优先于吞吐。
+- 内核 root 只映射低端 MMIO 与 RAM 的 S-only 恒等大页；用户 AS 另建低位 Sv39 页表。`SYS_MAP` 仅映射用户页且要求 frame cap 权限覆盖请求 prot；`PROTECT` 只能降权；`UNMAP` 回收 PTE 与帧引用前完成危险转换的同步失效。
+- 帧/AS/页表页引用计数；帧还可“捐赠”进仅剩所有权引用的 reusable bank，之后可重新分配。仍被 PTE、别名或能力引用的帧拒绝捐赠。AS 最后引用销毁时递归回收页表并递减映射帧；cap 的权限引用与 PTE 的映射引用独立，撤销委派 cap 不破坏既有映射（Case5）。
+- 代际协议：修改映射的 hart 在锁内本地刷新，递增全局 TLB 代际并向所有在线其他 hart 发 IPI；目标 hart 在安全点执行 `sfence.vma` 后 Release 发布 ACK。持锁等待前所有自旋路径服务挂起刷新，避免“持锁者等 ACK、目标等锁”。危险回收/覆写只在所需 ACK 完成后发生，不以永久 BUSY 替代。ADR 0003；缺口是尚无强制任务迁移定向/系统化压力证明。
+- 用户复制/日志/scalar 输出逐页走 `translate_user` 检查 U 位、叶项和读写/执行权限；S-mode 不启用 SUM。失败返回 `ERR_FAULT`。
 
-## 2. 启动、内存与 SMP
+## 3. 能力、对象与撤销
 
-`_start` 在引导 hart 上设置 16 KiB 内核栈、清零 `.bss`、调用 `kmain(boot_hart)`。OpenSBI 可以把任意物理 hart 作为引导 hart；内核不假定它是 0，而是把 `boot_hart` 记录为唯一 bootstrap hart，安装它的 `stvec/sscratch/sie`，打印 `aistaCore: microkernel mechanisms only (SMP)`，装载 `init` 的 AS 与 TCB，然后对除 `boot_hart` 外的 `h=0..MAX_HARTS-1` 调用 SBI HSM `hart_start`；返回 0 才计入 `expected`，不存在的 hart 被跳过。次级 hart 从 `secondary_entry` 进入 `secondary_main`：初始化本 hart 陷阱环境、递增 `ONLINE_MASK/ONLINE_COUNT`、开定时器，并等待 `BOOT_RELEASE`。引导 hart 等到 `ONLINE_COUNT == expected`，打印 `aista: harts online=N`，开定时器、切换到初始 AS、释放启动屏障，然后各 hart 竞争领取就绪任务。
+- 每任务 64 槽，cap 记录 kind、对象索引、对象 generation、slot generation/stamp、rights 与父来源 `(task,slot,stamp)`。对象或槽复用后旧的 generation 不匹配即拒绝；伪造、错误类型、权限不足、越权派生/授权都 fail closed。
+- `DERIVE` 在调用者表内派生子集权限；`CAP_GRANT(tcb,dst,src,rights)` 需 `RIGHT_GRANT` 并检查目标槽忙/权限，全部成功才安装。`CAP_DELETE` 删除单枚（root 禁止）；`REVOKE(root)` 按来源戳闭包删除所有任务中的活后代、保留根，释放引用但不会拆掉其他独立引用仍钉住的资源。
+- 对象种类：AUTHORITY(1)、ENDPOINT(2)、NOTIFICATION(3)、AS(4)、TASK(5)、FRAME(6)、一次性 REPLY(7)、MMIO(8)。Task 状态含 Created/Ready/Running/BlockedSend/BlockedRecv/BlockedNotify/BlockedWait/BlockedReply/Dead（精确枚举见 `kernel/objects.rs:113-124`）；等待图由任务等待链与对象等待队列管理，`TASK_WAIT` 环拒绝且不留下半阻塞；退出/杀死/故障清理所有队列/回复/能力/AS 引用并唤醒父等待者。
+- 通知为 64 位 word；`WAIT_MASK` 按掩码阻塞消费，`POLL` 非阻塞，多等待者按各自 mask 竞争消费；退出清理等待引用。
+- MMIO 能力由 authority 的 `RIGHT_ALLOC_MMIO` 创建，只允许受控低端设备窗口；`MMIO_MAP` 强制 U 页映射和授权 prot，映射变更同样进入全局 shootdown。PLIC 中断绑定通知，必须先 claim/处理再 ack/complete，驱动死亡解绑并允许重启。
 
-每个 hart 有独立 16 KiB 陷阱栈、`sscratch`、`HART_CURRENT[hart]`、`HART_USED[hart]` 与 S-timer（约每 10 ms 触发一次）。物理 hart id 假定在 `0..MAX_HARTS-1`。`HART_USED` 只记录实际进入过 U-mode 的 hart，收尾打印 `harts_used`。
+## 4. 系统调用 ABI
 
-### 地址空间
+`ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。
 
-- 内核静态 `KERNEL_ROOT` 只映射两个 S-only 1 GiB 恒等叶：`root[0]` 覆盖 `0x00000000–0x3FFFFFFF` 低端 MMIO 窗口（PLIC、UART），R/W、无 X；`root[2]` 覆盖 `0x80000000–0xBFFFFFFF` RAM，R/W/X。两叶的 U 位均为 0，U-mode 无法访问内核与 MMIO。
-- `SYS_AS_CREATE` 创建独立用户 AS：根页表包含同样的两个 S-only 恒等叶，用户区在 VPN[2]≠2 的低半区（`load_task` 使用代码 `0x40000000`、栈顶 `0x50000000`）。AS 是一个引用计数对象，最后一个引用释放时销毁全部用户页表页并递减映射帧的引用。
-- `SYS_FRAME_ALLOC` 返回一个带代际的 Frame 能力，物理页来自静态 ARENA；`SYS_MAP/UNMAP/PROTECT` 按用户 AS 权限位操作。映射只允许用户区页对齐地址，PTE 写物理 PPN。Frame 与 AS 上的权限位取 `PROT_READ/WRITE/EXEC`；映射时请求权限必须是 Frame 能力权限的子集，Protect 只能单调降权。
-- 内核启用 Sv39 并逐次切换任务的 `satp`、执行 `sfence.vma`。修改正在其他 hart 上运行的 AS 被拒绝为 `ERR_BUSY`；修改当前 AS 后刷新本地 TLB。由于每个 AS 同时只归属一个任务，迁移到其他 hart 时会重新写 `satp`。
-- 内核不启用 SUM；`copy_from_user/copy_to_user` 与 `frame_write` 通过 `translate_user` 显式遍历目标 AS 页表，检查空项、非叶项、U 位与读写权限（执行映射另查 X），随后只访问校验得到的物理地址。所有内核/用户数据交换都经内核缓冲，任务间不共享同一 U 页。
-
-## 3. 能力系统
-
-任务启动时能力表全空，由 `sys_task_create` 按父任务请求分配槽 0（root authority cap）。根 cap 不可删除、不可撤销，携带 `RIGHT_AUTH_ALL = ALLOC_AS|ALLOC_TASK|ALLOC_FRAME|ALLOC_IPC|ALLOC_IRQ`；资源只能通过持有对应 alloc 权限的 root 句柄创建，不能凭空创建或放大权限。
-
-每枚 Cap 保存：有效位、对象种类（`ENDPOINT/FRAME/AS/TASK/NOTIFICATION/AUTHORITY`）、对象池下标、对象代际、权限位、父来源 `(parent_task, parent_slot, parent_stamp)`。`CAP_STAMPS[task][slot]` 在槽每次重用后变化，因此旧父来源不会被误认作新 cap。对象池删除时递增代际，旧句柄无法命中复用后的对象（返回 `ERR_BADF`）。
-
-- **派生 `SYS_DERIVE(old, rights)`**：在当前任务分配新槽，权限必须为原权限的非空子集；增加权限返回 `ERR_PERM`，零或未知位返回 `ERR_INVAL`。新 cap 的来源指向当前任务和旧槽。
-- **授予 `SYS_CAP_GRANT(tcb, dst, src, rights)`**：调用者持有目标任务 TCB 的 `TCTL|GRANT`，且持有 `src` 原 cap；`rights` 必须是 `src` 权限子集；`dst` 必须空闲。能力复制到目标任务的 dst 槽，并记录来源为调用者的 src 槽。
-- **删除 `SYS_CAP_DELETE(handle)`**：移除当前任务的单个 cap，减少对象引用。删除 Created 任务的最后一枚 TCB cap 会清理未启动任务；Dead 任务在最后 TCB cap 删除时释放僵尸 TCB。root 与越界/空槽均拒绝。
-- **撤销 `SYS_REVOKE(handle)`**：以调用者的 handle cap 为根，在全局 `(task, slot)` 图上按来源戳做传递闭包，删除其在所有任务中的活后代（包括跨任务 grant 的副本），但**保留根本身**。对象引用计数随之下降，因此撤销可释放不再被任何 cap/调度器/等待者持有的端点、帧、通知、AS 或 TCB。撤销只处理当前存活的来源戳，旧来源不会误删槽复用后的新 cap。
-- 每次系统调用都重新查调用者的 cap：检查 valid、代际、对象种类与所需 `RIGHT_*`；无权限、过期或错误类型返回 `ERR_PERM/ERR_BADF`。
-
-## 4. 对象与系统调用 ABI（v2）
-
-调用号在 `a7`，参数在 `a0`–`a4`，返回值写 `a0`（`isize`，负数为错误）。只有一个 U→S 入口 `ecall`。错误码：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。
-
-| 号 | 名称 | 参数 (a0…a4) | 结果 |
+| 号 | 名称 | 参数 (a0…a4) | 语义/结果 |
 |---:|---|---|---|
-| 1 | `SYS_LOG` | ptr,len≤512 | 内核经 SBI 输出校验过的用户字符串；0 或错误 |
-| 2 | `SYS_EXIT` | code | 记录退出状态并结束当前任务 |
-| 3 | `SYS_YIELD` | — | 当前任务置 Ready 后重新调度 |
-| 4 | `SYS_ENDPOINT` | auth | 分配端点，返回带 SEND\|RECV 的新 cap |
-| 5 | `SYS_DERIVE` | old,rights | 同任务子集派生 |
-| 7 | `SYS_SEND` | handle,ptr | 复制 32B 消息；可能阻塞 |
-| 8 | `SYS_RECV` | handle,ptr | 接收或阻塞等待 |
-| 9 | `SYS_NB_RECV` | handle,ptr | 非阻塞接收或 `ERR_AGAIN` |
-| 10 | `SYS_HARTID` | — | 当前物理 hart id |
-| 11 | `SYS_CAP_DELETE` | handle | 删除单枚 cap |
-| 12 | `SYS_REVOKE` | handle | 级联撤销活后代、保留根 |
-| 13 | `SYS_CAP_GRANT` | tcb,dst,src,rights | 把子集权限授予目标任务指定槽，返回目标槽 |
-| 14 | `SYS_AS_CREATE` | auth | 创建空 AS，返回带 MAP\|UNMAP\|PROTECT 的 cap |
-| 15 | `SYS_FRAME_ALLOC` | auth | 分配清零帧，返回带 R\|W\|X 的 cap |
-| 16 | `SYS_FRAME_WRITE` | frame,ptr,len,off | 从用户缓冲复制 len 字节到帧偏移 off（不跨页） |
-| 17 | `SYS_MAP` | as,frame,va,prot | 映射一页；prot 为 Frame 权限子集 |
-| 18 | `SYS_UNMAP` | as,va | 解除一页并减帧引用 |
-| 19 | `SYS_PROTECT` | as,va,prot | 仅可降权；缺页或放大返回错误 |
-| 20 | `SYS_TASK_CREATE` | auth,as,entry,sp,arg | 绑定独占 AS 创建 Created 任务，返回带 TCTL\|GRANT 的 TCB cap |
-| 21 | `SYS_TASK_START` | tcb | Created→Ready；其他状态 `ERR_BUSY` |
-| 22 | `SYS_TASK_WAIT` | tcb,out_ptr | 父任务等待并取回 8 字节退出状态；可能阻塞 |
-| 23 | `SYS_TASK_KILL` | tcb | 杀死目标；运行中的目标置 kill_pending 并发送 IPI |
-| 24 | `SYS_NOTIFY_CREATE` | auth | 创建通知，返回带 NOTIFY\|WAIT 的 cap |
-| 25 | `SYS_NOTIFY_SIGNAL` | notif,bits | 原子 OR 到 64 位 word，唤醒一个等待者；0 位 `ERR_INVAL` |
-| 26 | `SYS_NOTIFY_WAIT` | notif,out_ptr | word 非零则取出并清零；否则阻塞等待 |
-| 27 | `SYS_IRQ_CREATE` | auth,irq | 绑定 PLIC source 到新通知并返回带 NOTIFY\|WAIT 的 cap |
-| 28 | `SYS_NOTIFY_ACK` | notif | 仅中断型通知可重新使能源；普通通知 `ERR_INVAL` |
+| 1 | LOG | ptr,len | 校验后向串口输出，len≤512 |
+| 2 | EXIT | code | 记录状态并终止任务 |
+| 3 | YIELD | — | 当前 Running→Ready 后重调度 |
+| 4 | ENDPOINT | auth | 新端点 SEND\|RECV cap |
+| 5 | DERIVE | old,rights | 同任务非空权限子集派生 |
+| 7 | SEND | ep,ptr | 发送 32B；可能阻塞或失败 |
+| 8 | RECV | ep,ptr | 接收 32B；空则阻塞 |
+| 9 | NB_RECV | ep,ptr | 非阻塞接收，空返 AGAIN |
+| 10 | HARTID | — | 当前物理 hart id（0..3） |
+| 11 | CAP_DELETE | handle | 删当前任务单枚 cap，root 拒绝 |
+| 12 | REVOKE | handle | 递归撤销活后代，保留根 |
+| 13 | CAP_GRANT | tcb,dst,src,rights | 授权到目标空闲槽，成功返槽号 |
+| 14 | AS_CREATE | auth | 新 AS cap（MAP\|UNMAP\|PROTECT） |
+| 15 | FRAME_ALLOC | auth | 分配清零帧，返回 R\|W\|X\|DONATE 等 frame cap |
+| 16 | FRAME_WRITE | frame,ptr,len,off | 校验用户源后写帧，长度/偏移不跨页 |
+| 17 | MAP | as,frame,va,prot | 映射一页并取映射引用 |
+| 18 | UNMAP | as,va | 解除一页，安全失效后减引用 |
+| 19 | PROTECT | as,va,prot | 只降权，全局失效完成后返 |
+| 20 | TASK_CREATE | auth,as,entry,sp,arg | 绑定 AS 创建 Created TCB；AS 可被后续共享 |
+| 21 | TASK_START | tcb | Created→Ready |
+| 22 | TASK_WAIT | tcb,out | 阻塞/轮询退出状态到 u64；环 BUSY |
+| 23 | TASK_KILL | tcb | 杀目标；Running 置 kill_pending 并 IPI |
+| 24 | NOTIFY_CREATE | auth | 新通知 cap |
+| 25 | NOTIFY_SIGNAL | notif,bits | OR 入 word 并按等待者掩码交付 |
+| 26 | NOTIFY_WAIT | notif,out | 阻塞等非零 word，消费并返 u64 |
+| 27 | IRQ_CREATE | auth,irq | 绑定 PLIC 源到新通知 |
+| 28 | NOTIFY_ACK | notif | IRQ 通知 ack/complete 再使能；普通通知 INVAL |
+| 29 | NOTIFY_WAIT_MASK | notif,out,mask,flags | flags=0 阻塞/1 轮询，按 mask 消费 |
+| 30 | NOTIFY_POLL | notif,out,mask,unused | mask 轮询；非零 a3 应拒绝 |
+| 31 | CALL | ep,send_ptr,recv_ptr | 发 32B 阻塞调用；一次性 Reply 到达后用户结果写回 |
+| 32 | RECV_REPLY | ep,out,slot | 收调用消息并在指定空槽安装 Reply；错误不吞调用 |
+| 33 | REPLY | reply,ptr | 校验用户请求，至多一次回复；旧/伪造/已取消返 BADF/NOENT 并消费 |
+| 34 | CAP_SEND | ep,msg,handles,count | 移动最多 2 枚权利随 32B 消息原子发送 |
+| 35 | RECV_CAPS | ep,msg,slots,slot_count | 收消息+能力到指定槽；容量/权限/任何失败整体回滚 |
+| 36 | FRAME_DONATE | frame | 将仅剩自身所有权引用的帧还给用户可复用 bank |
+| 37 | MMIO_CREATE | auth,base,pages | 受权限检查创建设备 MMIO cap |
+| 38 | MMIO_MAP | as,mmio,va,prot | 映射设备页，prot 受限，走 shootdown |
+| 39 | RDTIME | — | 只读虚拟单调 ticks（基准用，无副作用） |
+| 40 | TEST_FAULT | — | 仅 `aista_fault_suite` 测试内核存在；其余构建返 NOSYS |
 
-资源上限全部是编译期常量：`MAX_TASKS=16`、`MAX_CAPS=64`、`MAX_ENDPOINTS=32`、`MAX_NOTIFICATIONS=32`、`MAX_AS=24`、`ARENA_PAGES=512`（2 MiB）、每端点 `MSG_DEPTH=2`、`MAX_HARTS=4`、每 hart 陷阱栈 16 KiB。端点消息固定 32 字节（四个 `u64`）。没有交换、mmap 按需分配、动态扩容或多级反馈队列。
+编号 6 未使用。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表是中期摘要，不是 G7 逐错误矩阵签收。
 
-### 任务、端点与等待语义
+## 5. 调度、中断与当前验证边界
 
-- **任务创建**：`TASK_CREATE` 要求 AS 无归属、`entry` 已映射为 U 可执行页、`sp` 16 字节对齐且 `sp-8` 映射为 U 可写；AS 绑定给新任务并取得内部引用。调用者必须持有目标 AS 的 MAP 权限与 `ALLOC_TASK` 授权的 root。内核不读取镜像、不假设代码布局；`init` 先用 `FRAME_WRITE` 填充物理帧，再 `MAP` 为 RX/RW，最后创建任务。
-- **终止与僵尸**：`TASK_WAIT` 返回 u64 状态：`STATUS_EXITED(0)` 低 32 位为退出码；`STATUS_FAULTED(1)` 低 32 位为 scause；`STATUS_KILLED(2)`。任务退出/故障/被杀时 `finish_task_locked` 清理全部等待队列成员关系、撤销自身全部 cap（包括 TCB 自引用之外的资源）、释放 AS 内部引用、唤醒等待它的父任务并释放调度器引用；父任务的 TCB cap 仍保留时形成 Dead 僵尸，可重复 `TASK_WAIT` 查询，直到 `CAP_DELETE` 回收 TCB。`TASK_KILL` 对自身返回 `ERR_INVAL`，对已 Dead 返回 0；运行中目标由 IPI 在下次陷入/中断入口立即终止，非运行目标在锁内直接清理。`TASK_WAIT` 不要求目标已启动或已退出。
-- **端点**：每端点最多 2 条缓冲消息。发送优先级：有阻塞接收者则直接复制交付；邮箱未满则入邮箱；否则消息副本进入发送者 TCB 并挂入 `send_q` 阻塞。邮箱满导致接收阻塞语义已由发送队列消解。接收：邮箱非空则消费队首并把最早阻塞发送者提升进邮箱（FIFO 顺序）；非阻塞且空返回 `ERR_AGAIN`；阻塞接收挂入 `recv_q`。指针在阻塞挂起前校验，唤醒时由内核写到同一任务同一 AS 的目标地址；若写入失败，等待者以故障状态结束。退出/被杀的任务会从队列摘除，阻塞消息随 TCB 释放。
-- **通知**：与端点分离，用于中断/事件。`NOTIFY_WAIT` 在 word 非零时复制整个 u64 并清零；否则挂入等待队列。`NOTIFY_SIGNAL` 把 bits OR 到 word；若存在等待者，唤醒队首并交付当前全部 bits 后清零；其他位由后续 signal 重新累积。等待者阻塞期间持有通知对象引用，故障退出时释放。
-
-## 5. 调度、陷阱与并发
-
-- **状态**：`Unused/Created/Ready/Running/BlockedSend/BlockedRecv/BlockedNotify/BlockedWait/Dead`。`Running` 任务必由唯一 hart 的 `HART_CURRENT` 指向；`Blocked*` 挂入相应对象队列并增加对象引用。
-- **抢占式全局轮转**：`SCAN_CURSOR` 在锁内选下一个 `Ready`，改为 `Running`、记录 `HART_CURRENT/HART_USED`。S-timer 每次重装后把当前 Running 置 Ready 并让出 hart，因此纯用户死循环也会被抢占；`SYS_YIELD`、阻塞、退出与故障也是调度点。IPI 用于运行中目标被 kill 时立即打断目标 hart；非 kill 的普通 IPI/软件中断让当前任务让出。
-- **空闲与关机**：hart 找不到 Ready 且 `system_quiescent_locked()` 为真时，最后一个持锁 hart 进入收尾：若尚有阻塞/未启动 Created 任务则 `AISTA_DEADLOCK`，否则打印 `AISTA_DONE exited=… faulted=… killed=… bad=… harts_used=… status=…` 并调用 SBI System Reset 关机。`bad` 统计非零退出码；`faulted` 与 `killed` 独立计数，因此包含故意负例的验收测试最终可能是 `status=2`，这不等于 `init` 失败；脚本以 `init: all checks passed`、`exit task=0 code=0` 和最终计数模式共同断言。
-- **陷阱帧**：每 hart 独立 16 KiB 内核栈；入口保存 x1–x31 与 `sepc/sstatus/scause/stval` 到栈上 `TrapFrame`，Rust 恢复当前任务状态、分发，然后 `trap_restore` 恢复并 `sret` 回 U-mode。`ecall` 路径在阻塞或立即返回前都把保存的 `sepc` 加 4，唤醒时直接继续 ecall 之后的指令，返回值写入 `a0`；运行中任务普通返回时同样写 `a0`。U-mode 异常（缺页、非法指令等）只将当前任务以 `STATUS_FAULTED` 加 cause 结束；S-mode 异常打印诊断并 panic/关机。实际故障验收观察 `cause=13`（读内核地址）与 `cause=15`（写只读代码页）。
-- **锁**：`KERNEL_LOCK` 是 `AtomicBool` 自旋锁，采用 Acquire/Release；所有任务表、端点、通知、能力、对象池、帧元数据、PLIC 寄存器和收尾状态都只在锁内访问。`trap_handler` 首先加锁，系统调用和调度选择在锁内完成，进入 U-mode 前释放；用户任务运行期间不持锁，因此多 hart 可并行执行 U-mode 代码。没有细粒度对象锁、RCU、无锁队列、优先级继承或公平性保证。
-
-## 6. 外部中断委托
-
-`SYS_IRQ_CREATE(auth, irq)` 要求 `ALLOC_IRQ`；`irq` 必须在 `1..1023` 且当前没有其他通知绑定同一 source。内核把 PLIC 优先级寄存器设为 1，在所有在线 hart 的 S-mode context（`ctx=2*h+1`，使能位图基址 `PLIC_BASE+0x2000+ctx*0x80`）使能 source，分配 `irq!=NO_IRQ` 的通知并返回 `NOTIFY|WAIT` cap。通知 word 的第 `(irq & 63)` 位用于表示该 source 事件。
-
-S-mode external interrupt（scause code 9）进入 `handle_external_irq_locked`：读取本 hart PLIC claim，找到对应通知后关闭所有在线 context 中该 source 的使能、写 complete，再以位图 signal 通知。若没有绑定则输出 unbound 诊断后 complete。用户通过 `SYS_NOTIFY_ACK` 在确认设备后重新使能同一 source，Ack 策略与设备清理由用户驱动负责；内核不运行驱动线程。中断使能/claim/complete 与通知位语义在 QEMU 配置下完成绑定和书签验收；当前 `init` 的 IRQ 用例覆盖创建、重复绑定拒绝、非法 source、Ack 及普通通知拒绝 Ack，**未包含真实外部设备注入测试**，不能据此宣称完整驱动可用。
-
-## 7. U-mode 启动器与验收套件
-
-`init` 是唯一嵌入内核的 U-mode 程序；其余镜像由 `build-standalone.sh` 分别编为原始 RV64 二进制并编入 `init` 的只读数据。`init` 通过 `AS_CREATE/FRAME_ALLOC/FRAME_WRITE/MAP/TASK_CREATE/CAP_GRANT` 自选布局加载镜像，并用 root authority 的分配权限创建资源、用 cap 授予子集权限。它依次验证：
-
-1. **权利与 Echo**：派生 echo 的 recv-only/send-only 与 init 的 send-only/recv-only；反向权限操作被拒；未映射/只读地址作为收发缓冲被拒；三个端点往返及消息变换全部一致，随后发送 shutdown。
-2. **能力树撤销**：创建多级派生并跨任务授予，`SYS_REVOKE` 删除活后代、保留根，叶子操作失效，根仍可继续使用。
-3. **定时器抢占**：两个纯 U-mode 忙循环 `spinner` 各跑 300M 次迭代；无系统调用，由 10 ms 时钟中断驱动两者交错完成。
-4. **故障隔离**：`probe` 读内核地址与写自身代码触发缺页，只终止探针；init 继续并验证 `STATUS_FAULTED` 与 cause。
-5. **任务生命周期**：`child` 返回 arg&63=42，父任务 `TASK_WAIT` 取到退出码并验证重复 wait；杀死阻塞在通知上的 waiter 并回收；杀死正在另一 hart 上运行的 spinner，通过 IPI 立即回收；验证父任务持有 TCB cap 时 zombie 仍可等待。
-6. **通知与跨任务撤销**：单任务通知、waiter 阻塞/唤醒位模式、撤销跨任务授予后 waiter 的旧句柄被拒（若 revoke 先于 wait 到达则立即拒绝；若 waiter 已阻塞则由 signal 唤醒后再拒绝）、pending word 合并、垃圾回收。
-7. **内存、帧与资源回收**：AS/Frames/任务链创建、protect 降权、unmap/remap、错误权限和地址拒绝；随后执行 600 轮（超过 512 页 ARENA 容量）的创建/映射/写/退出/回收循环，证明帧、页表、TCB 与句柄真正复用而非线性泄漏。
-8. **IRQ 委托书签**：创建 source 10 的通知、重复绑定与非法 source 拒绝、ACK、普通通知 ACK 被拒、删除后允许重绑定。
-
-`echo`、`probe`、`child`、`waiter`、`spinner` 均为无 std/libc 的独立 U-mode 原始镜像；它们只使用 ABI syscall。QEMU 串口断言位于 `kernel/test-qemu.sh`，要求 `-smp 1/2/4` 均经 SBI 正常关机、在线 hart 数正确、全部里程碑出现、无 `init: FAILED`/panic/deadlock，并且 `harts_used` 在多核配置至少为 2（实测可达 4）。
-
-## 8. 构建、验证边界与已知限制
-
-```sh
-bash kernel/build-standalone.sh      # 生成 kernel.elf 与六个用户镜像
-bash kernel/test-qemu.sh             # 默认 -smp 1、2、4
-QEMU_SMP_LIST=4 bash kernel/test-qemu.sh
-```
-
-工具链可用环境变量 `RUSTC`、`AISTA_NONE_SYSROOT`、`QEMU`、`QEMU_TIMEOUT` 覆盖。本工作区已验证：rustc 1.85.1、QEMU 8.2.2/OpenSBI 1.3；`kernel/test-qemu.sh` 在 `QEMU_SMP_LIST="1 2 4"` 下连续运行退出 0 并输出 `QEMU_SMOKE_OK harts=[1 2 4]`；另连续 12 次 `-smp 4` 回归覆盖了 OpenSBI 引导 hart=0/1/2/3，全部为 `harts_used=4` 并正常关机；编译无警告。输出样本与计数说明见根目录 README。
-
-必须明确的限制：
-
-- 固定资源、单全局锁，扩展到更多核会受锁竞争和 PLIC 上下文数量影响；无 SMMU、缓存分区或实时保证。
-- AS 修改对正在其他 hart 上运行的 AS 返回 `ERR_BUSY`；对当前运行 AS 的 TLB 刷新只在本 hart，其他 hart 若曾运行该 AS，会在任务迁移切换 `satp` 时刷本地 TLB。尚未实现跨 hart TLB shootdown，因为单任务单 AS 归属与切换路径已避免并发同 AS 访问。
-- 外部中断通路只完成书签/委托逻辑验证，未接真实用户驱动、尚未验证中断风暴/多源优先级/设备复位；不要把测试通过等同于设备驱动完整性。
-- 固定上限内没有动态堆；极限资源压力、长时间随机并发、锁活性、内存一致性与安全属性均未形式化验证，也没有 fuzz/litmus 测试。对外提供服务前仍需更强的并发测试、时间/中断压力、最小权限审计与真实硬件验证。
+- 每 hart 在定时器（约 10 ms QEMU 时间片）/软件 IPI/外部中断/同步 syscall 返回路径持全局锁更新 TCB 与选择 Ready 任务；切 AS 写 `satp` 并本地 `sfence.vma`。无亲和性、优先级、用户调度策略或可替换调度器。
+- 外部中断：S-mode 读 PLIC claim，按 IRQ 绑定的通知发位；绑定/解绑/确认和 U-mode MMIO 分发由 cap 强制。真实 16550 UART 发送、PLIC 中断发送、socket RX 唤醒及驱动死亡重启已在 QEMU `-smp 1/2/4` 实跑；仍只一个设备，无 DMA/IOMMU/通用驱动框架或 E3。
+- 服务：SDK 的 Cap/RPC/一次性 Reply/通知/Frame/AS/typed KV/Audit；固定 8 项 KV 服务在每次请求前调用独立审计服务，普通客户端与服务间的在途死亡返回 NoEntry，经控制端点接收新实例降权能力；共享帧客户端/服务各自映射同一帧做零拷贝原地校验。没有通用服务监督、版本 ABI 冻结或生产加固。
+- 验证：普通 smoke 1/2/4、四核 8 次 stress、UART RX、opt-in fault suite、IPC 基线；详见实施日志与 `docs/evidence/`。G1 强制迁移/全路径故障注入、G6 一致收益优化与 E3、G7 最终干净复跑均未完成；本设计与 ABI 不得被宣传为 v1.0 已验收。
