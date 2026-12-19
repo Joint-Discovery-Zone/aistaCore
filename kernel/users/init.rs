@@ -29,6 +29,7 @@ static PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/probe.bin"
 static NOTIFY_MASK_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/notify_mask.bin"));
 static REPLIER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/replier.bin"));
 static CALLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/caller.bin"));
+static CAP_RECEIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_receiver.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -707,25 +708,32 @@ fn test_call_and_one_shot_reply() {
     let mut request = [7u64, 0x1122_3344_5566_7788, 0x0f0f_f0f0_aaaa_5555, 0];
     let mut answer = [0u64; 4];
 
-    let normal = load_task(REPLIER_IMG, 0);
+    let normal = load_task(REPLIER_IMG, 3);
     expect_eq(
         syscall(SYS_CAP_GRANT, normal.1, 0, ep, RIGHT_RECV),
         0,
         "grant replier receive",
     );
     start_task(normal.1, "start replier");
-    let rc = syscall(
-        SYS_CALL,
-        ep,
-        request.as_mut_ptr() as usize,
-        answer.as_mut_ptr() as usize,
-        0,
-    );
-    expect_eq(rc, 0, "synchronous call returns after reply");
-    if answer[0] != 8 || answer[1] != 0x5245_504c_594f_4b31
-        || answer[2] != (request[2] ^ 0x55aa_55aa_1234_5678)
-    {
-        fail("call reply payload mismatch");
+    // One server, one endpoint, three sequential round trips. The server's
+    // Reply capability is installed and consumed afresh on every request.
+    for round in 0..3usize {
+        request[0] = 7 + round as u64;
+        request[2] = 0x0f0f_f0f0_aaaa_5555u64.wrapping_add(round as u64);
+        answer = [0u64; 4];
+        let rc = syscall(
+            SYS_CALL,
+            ep,
+            request.as_mut_ptr() as usize,
+            answer.as_mut_ptr() as usize,
+            0,
+        );
+        expect_eq(rc, 0, "synchronous call returns after reply");
+        if answer[0] != 8 + round as u64 || answer[1] != 0x5245_504c_594f_4b31
+            || answer[2] != (request[2] ^ 0x55aa_55aa_1234_5678)
+        {
+            fail("multi-round call reply payload mismatch");
+        }
     }
     if wait_status(normal.1) != 0 {
         fail("replier rejected forged or replayed reply");
@@ -778,7 +786,89 @@ fn test_call_and_one_shot_reply() {
     cleanup_task(server.1, server.0);
     delete_cap(gate, "delete cancel gate");
     delete_cap(ep, "delete call endpoint");
-    done("call, one-shot reply, forged/replayed reply, server death and caller cancel");
+    done("call, one-shot reply, forged/replayed reply, server death and caller cancel, 3 rounds");
+}
+
+fn test_message_capability_transfer() {
+    log("caps init hart=");
+    os_dec(syscall(SYS_HARTID, 0, 0, 0, 0) as usize);
+    log("\n");
+    let mut msg = [0x4341_5053_4d53_4731u64, 0, 0, 0];
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "caps endpoint");
+    let recv0 = load_task(CAP_RECEIVER_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, recv0.1, 0, ep, RIGHT_RECV), 0, "grant caps receiver 0");
+    let n1 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 1");
+    let handles = [n1 as u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, handles.as_ptr() as usize, 1), 0, "send one cap");
+    // Moving, not copying: the sender's slot is invalid immediately.
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n1, 1, 0, 0), ERR_BADF, "moved cap leaves sender");
+    start_task(recv0.1, "start caps receiver 0");
+    if wait_status(recv0.1) != 0 {
+        fail("receiver did not exercise transferred notification capability");
+    }
+    cleanup_task(recv0.1, recv0.0);
+    delete_cap(ep, "delete caps endpoint 0");
+
+    // Two capabilities with invalid/duplicate/occupied/wrong-count/faulting
+    // receive attempts, followed by exact successful installation.
+    msg = [0u64, 0, 0, 0xfeed_face_cafe_beef];
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "caps pair endpoint");
+    let recv1 = load_task(CAP_RECEIVER_IMG, 1);
+    expect_eq(syscall(SYS_CAP_GRANT, recv1.1, 0, ep, RIGHT_RECV), 0, "grant caps receiver 1");
+    let n2 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 2");
+    let n3 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 3");
+    let pair = [n2 as u16, n3 as u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, pair.as_ptr() as usize, 2), 0, "send two caps");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n2, 1, 0, 0), ERR_BADF, "first moved cap gone");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n3, 1, 0, 0), ERR_BADF, "second moved cap gone");
+    start_task(recv1.1, "start caps receiver 1");
+    if wait_status(recv1.1) != 0 {
+        fail("receiver atomic failure matrix failed");
+    }
+    cleanup_task(recv1.1, recv1.0);
+    delete_cap(ep, "delete caps pair endpoint");
+
+    // Sender-side: full queue is rejected without moving caps; invalid or
+    // duplicate source leaves the valid source intact; non-leaf source is
+    // rejected to preserve revocation parent links.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "caps errors endpoint");
+    msg = [0x1111_2222_3333_4444u64, 0, 0, 0];
+    expect_eq(syscall(SYS_SEND, ep, msg.as_ptr() as usize, 0, 0), 0, "fill caps queue 1");
+    expect_eq(syscall(SYS_SEND, ep, msg.as_ptr() as usize, 0, 0), 0, "fill caps queue 2");
+    let n4 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 4");
+    let one = [n4 as u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_AGAIN, "full queue rejects cap send");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 1, 0, 0), 0, "cap survives full queue");
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 1, 0), 0, "cap wait after full queue");
+    if word != 1 { fail("cap bit after full queue"); }
+    let mut drain = [0u64; 4];
+    expect_eq(syscall(SYS_RECV, ep, drain.as_mut_ptr() as usize, 0, 0), 0, "drain plain 1");
+    expect_eq(syscall(SYS_RECV, ep, drain.as_mut_ptr() as usize, 0, 0), 0, "drain plain 2");
+    let bad = [n4 as u16, 63u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, bad.as_ptr() as usize, 2), ERR_BADF, "invalid second source rolls back first");
+    let twice = [n4 as u16, n4 as u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, twice.as_ptr() as usize, 2), ERR_INVAL, "duplicate source rejected");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 2, 0, 0), 0, "cap survives invalid sends");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 2, 0), 0, "cap wait after invalid sends");
+    if word != 2 { fail("cap bit after invalid sends"); }
+    let child = must(syscall(SYS_DERIVE, n4, RIGHT_WAIT, 0, 0), "derive child cap");
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_BADF, "non-leaf capability not transferred");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 4, 0, 0), 0, "parent survives leaf rejection");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 4, 0), 0, "parent wait after leaf rejection");
+    if word != 4 { fail("parent bit after leaf rejection"); }
+    delete_cap(child, "delete derived child");
+    delete_cap(n4, "delete caps notify 4");
+    delete_cap(ep, "delete caps errors endpoint");
+
+    // Endpoint destruction with a capability still in transit releases its
+    // references without leaking or leaving the notification usable.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "caps discard endpoint");
+    let n5 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 5");
+    let last = [n5 as u16];
+    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, last.as_ptr() as usize, 1), 0, "queue cap for discard");
+    delete_cap(ep, "delete endpoint with cap in transit");
+    done("capability transfer move, atomic receive failures, rollback and discard");
 }
 
 fn test_invalid_syscall_matrix() {
@@ -886,6 +976,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_irq_bookkeeping();
     test_notification_masks_and_multi_waiter();
     test_call_and_one_shot_reply();
+    test_message_capability_transfer();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");

@@ -74,13 +74,32 @@ pub const EMPTY_CAP: Cap = Cap {
 
 const NO_PARENT: (u16, u16, u32) = (NO_OBJ, 0, 0);
 
+/// Capability in transit. The message owns one object reference for each
+/// entry; entries never appear in user-visible message bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TransferredCap {
+    pub kind: u8,
+    pub idx: u16,
+    pub gen: u16,
+    pub rights: u32,
+}
+pub const EMPTY_XFER: TransferredCap = TransferredCap { kind: 0, idx: 0, gen: 0, rights: 0 };
+pub const MAX_MSG_CAPS: usize = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Message {
     pub bytes: [u8; MESSAGE_SIZE],
     /// Internal one-shot reply object carried only by SYS_CALL messages.
     pub reply: u16,
+    pub caps_count: u8,
+    pub caps: [TransferredCap; MAX_MSG_CAPS],
 }
-pub const EMPTY_MSG: Message = Message { bytes: [0; MESSAGE_SIZE], reply: NO_OBJ };
+pub const EMPTY_MSG: Message = Message {
+    bytes: [0; MESSAGE_SIZE],
+    reply: NO_OBJ,
+    caps_count: 0,
+    caps: [EMPTY_XFER; MAX_MSG_CAPS],
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
@@ -420,10 +439,7 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 // gone), release those references; a still-waiting caller is
                 // woken with ERR_NOENT by reply_finalize().
                 for i in 0..(ep.count as usize) {
-                    let r = ep.msgs[i].reply;
-                    if r != NO_OBJ {
-                        obj_ref_dec(KIND_REPLY, r as usize);
-                    }
+                    release_message_locked(&ep.msgs[i]);
                 }
                 ep.used = false;
                 ep.gen = next_gen16(ep.gen);
@@ -653,6 +669,28 @@ unsafe fn cap_remove_locked(task: usize, slot: usize) -> bool {
 // Endpoint message buffers and wait-queue promotion.
 // ---------------------------------------------------------------------------
 
+/// Drop kernel-owned resources held by a message that will never be
+/// received (endpoint destruction or cancelled blocked sender).
+/// Move a validated capability out of a task without dropping its object
+/// reference. Used only after every SYS_CAP_SEND resource check has passed.
+unsafe fn cap_take_locked(task: usize, slot: usize) -> Cap {
+    let t = &mut *task_ptr(task);
+    let c = t.caps[slot];
+    t.caps[slot] = EMPTY_CAP;
+    bump_stamp(task, slot);
+    c
+}
+
+unsafe fn release_message_locked(msg: &Message) {
+    for i in 0..(msg.caps_count as usize).min(MAX_MSG_CAPS) {
+        let c = msg.caps[i];
+        obj_ref_dec(c.kind, c.idx as usize);
+    }
+    if msg.reply != NO_OBJ {
+        obj_ref_dec(KIND_REPLY, msg.reply as usize);
+    }
+}
+
 unsafe fn ep_push_back(ep: usize, msg: Message) {
     let e = &mut *endpoint_ptr(ep);
     if (e.count as usize) >= MSG_DEPTH {
@@ -866,6 +904,8 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
         TaskState::BlockedSend { ep } => {
             let e = ep as usize;
             wq_remove(addr_of_mut!((*endpoint_ptr(e)).send_q), idx);
+            let pending = (*task_ptr(idx)).wait_msg;
+            release_message_locked(&pending);
             obj_ref_dec(KIND_ENDPOINT, e);
         }
         TaskState::BlockedRecv { ep, .. } => {
@@ -1698,6 +1738,183 @@ unsafe fn sys_send(cur: usize, handle: usize, ptr: usize) -> isize {
     0
 }
 
+/// Only live, derivable leaf capabilities may move in a message. AUTHORITY is
+/// kernel-root authority and REPLY is bound to one caller, so neither is
+/// transferable. Requiring a leaf keeps the derivation/revocation parent
+/// links valid across the move without retargeting another task's tree.
+unsafe fn cap_transferable_locked(cur: usize, slot: usize) -> bool {
+    let cap = (*task_ptr(cur)).caps[slot];
+    if !cap.valid || !object_alive(&cap) {
+        return false;
+    }
+    if matches!(cap.kind, KIND_AUTHORITY | KIND_REPLY) {
+        return false;
+    }
+    let stamp = CAP_STAMPS[cur][slot];
+    for t in 0..MAX_TASKS {
+        let task = &*task_ptr(t);
+        if task.state == TaskState::Unused {
+            continue;
+        }
+        for s in 0..MAX_CAPS {
+            let child = task.caps[s];
+            if child.valid
+                && child.parent_task as usize == cur
+                && child.parent_slot as usize == slot
+                && child.parent_stamp == stamp
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Nonblocking SEND carrying up to MAX_MSG_CAPS capabilities. All source and
+/// queue checks happen before any capability is moved. On success each moved
+/// capability's reference is owned by the queued message; on every error the
+/// sender, endpoint and object reference counts remain untouched.
+unsafe fn sys_send_caps(
+    cur: usize,
+    handle: usize,
+    msg_ptr: usize,
+    handles_ptr: usize,
+    count: usize,
+) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_SEND as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if count > MAX_MSG_CAPS {
+        return ERR_INVAL;
+    }
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    let mut msg = EMPTY_MSG;
+    if copy_from_user(root, msg_ptr, &mut msg.bytes).is_err() {
+        return ERR_FAULT;
+    }
+    let mut handles = [0u16; MAX_MSG_CAPS];
+    if count != 0 {
+        let mut raw = [0u8; 2 * MAX_MSG_CAPS];
+        if copy_from_user(root, handles_ptr, &mut raw[..count * 2]).is_err() {
+            return ERR_FAULT;
+        }
+        for i in 0..count {
+            handles[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+        }
+    }
+    for i in 0..count {
+        if handles[i] as usize >= MAX_CAPS || !cap_transferable_locked(cur, handles[i] as usize) {
+            return ERR_BADF;
+        }
+        for j in 0..i {
+            if handles[j] == handles[i] {
+                return ERR_INVAL;
+            }
+        }
+    }
+    let ep = cap.idx as usize;
+    if ((*endpoint_ptr(ep)).count as usize) >= MSG_DEPTH {
+        return ERR_AGAIN;
+    }
+    // No fallible operation remains. Move capabilities into the message and
+    // enqueue it as one atomic kernel critical section.
+    msg.caps_count = count as u8;
+    for i in 0..count {
+        let moved = cap_take_locked(cur, handles[i] as usize);
+        msg.caps[i] = TransferredCap {
+            kind: moved.kind,
+            idx: moved.idx,
+            gen: moved.gen,
+            rights: moved.rights,
+        };
+    }
+    ep_push_back(ep, msg);
+    0
+}
+
+/// Nonblocking RECV_CAPS. `slot_count` must exactly match the number of
+/// capabilities attached to the FIFO head. Every destination slot is checked
+/// (range, uniqueness, currently empty) before the message is dequeued or any
+/// slot changes. Installed capabilities retain exactly the sender's rights.
+unsafe fn sys_recv_caps(
+    cur: usize,
+    handle: usize,
+    msg_ptr: usize,
+    slots_ptr: usize,
+    slot_count: usize,
+) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_RECV as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if slot_count > MAX_MSG_CAPS {
+        return ERR_INVAL;
+    }
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    if !user_range_ok(root, msg_ptr, MESSAGE_SIZE, true) {
+        return ERR_FAULT;
+    }
+    let mut slots = [0u16; MAX_MSG_CAPS];
+    if slot_count != 0 {
+        let mut raw = [0u8; 2 * MAX_MSG_CAPS];
+        if copy_from_user(root, slots_ptr, &mut raw[..slot_count * 2]).is_err() {
+            return ERR_FAULT;
+        }
+        for i in 0..slot_count {
+            slots[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+        }
+    }
+    let ep = cap.idx as usize;
+    if (*endpoint_ptr(ep)).count == 0 {
+        return ERR_AGAIN;
+    }
+    let msg = (*endpoint_ptr(ep)).msgs[0];
+    if msg.caps_count as usize != slot_count {
+        return ERR_INVAL;
+    }
+    for i in 0..slot_count {
+        let s = slots[i] as usize;
+        if s >= MAX_CAPS {
+            return ERR_INVAL;
+        }
+        if (*task_ptr(cur)).caps[s].valid {
+            return ERR_BUSY;
+        }
+        for j in 0..i {
+            if slots[j] == slots[i] {
+                return ERR_INVAL;
+            }
+        }
+    }
+    // Copy can still fault. Do it before dequeue/installation so a bad
+    // userspace destination has no kernel-visible side effect.
+    if copy_to_user(root, msg_ptr, &msg.bytes).is_err() {
+        return ERR_FAULT;
+    }
+    let mut installed = 0isize;
+    for i in 0..slot_count {
+        let c = msg.caps[i];
+        let slot = cap_alloc_locked(
+            cur,
+            c.kind,
+            c.idx as usize,
+            c.gen,
+            c.rights,
+            NO_PARENT,
+            false, // take over the reference already owned by the message
+        );
+        if slot < 0 {
+            // Unreachable after the checks above; retained as a hard guard.
+            panic!("RECV_CAPS installation failed after validation");
+        }
+        installed += 1;
+    }
+    ep_pop_front(ep);
+    promote_sender_locked(ep);
+    installed
+}
+
 unsafe fn sys_recv(cur: usize, handle: usize, ptr: usize, nonblocking: bool) -> isize {
     let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_RECV as u32) {
         Ok(c) => c,
@@ -1711,9 +1928,9 @@ unsafe fn sys_recv(cur: usize, handle: usize, ptr: usize, nonblocking: bool) -> 
     let count = (*endpoint_ptr(ep)).count;
     if count > 0 {
         let msg = (*endpoint_ptr(ep)).msgs[0];
-        if msg.reply != NO_OBJ {
-            // A call owns a pending one-shot reply. Plain receive must not
-            // consume or drop it silently; the server must use RECV_REPLY.
+        if msg.reply != NO_OBJ || msg.caps_count != 0 {
+            // A call or an in-transit capability needs its dedicated receive
+            // contract. Plain receive must not consume or drop either.
             return ERR_INVAL;
         }
         if copy_to_user(root, ptr, &msg.bytes).is_err() {
@@ -1857,6 +2074,9 @@ unsafe fn sys_recv_reply(cur: usize, handle: usize, ptr: usize, slot: usize) -> 
     let ep = cap.idx as usize;
     if (*endpoint_ptr(ep)).count > 0 {
         let msg = (*endpoint_ptr(ep)).msgs[0];
+        if msg.caps_count != 0 {
+            return ERR_INVAL;
+        }
         if copy_to_user(root, ptr, &msg.bytes).is_err() {
             return ERR_FAULT;
         }
@@ -1996,6 +2216,8 @@ pub unsafe fn sys_dispatch(
         SYS_CALL => sys_call(cur, a0, a1, a2),
         SYS_RECV_REPLY => sys_recv_reply(cur, a0, a1, a2),
         SYS_REPLY => sys_reply(cur, a0, a1),
+        SYS_CAP_SEND => sys_send_caps(cur, a0, a1, a2, a3),
+        SYS_RECV_CAPS => sys_recv_caps(cur, a0, a1, a2, a3),
         _ => ERR_NOSYS,
     }
 }

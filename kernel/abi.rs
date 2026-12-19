@@ -85,6 +85,8 @@ pub const SYS_RECV_REPLY: usize = 32;
 /// Reply exactly once using a Reply capability: a0 reply handle, a1 data.
 /// The capability is consumed whether the pending caller still exists or not.
 pub const SYS_REPLY: usize = 33;
+pub const SYS_CAP_SEND: usize = 34;
+pub const SYS_RECV_CAPS: usize = 35;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

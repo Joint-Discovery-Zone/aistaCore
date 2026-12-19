@@ -1,6 +1,7 @@
 //! Call/reply server used by init's one-shot Reply tests.
 //! Handle 0 is a receive-only endpoint capability. arg:
-//!   0: receive a call, reply once, reject a forged and a replayed reply;
+//!   0: same as 3;
+//!   3: serve three sequential calls, rejecting forged/replayed reply each time;
 //!   1: receive a call and exit without replying (Reply capability death);
 //!   2: wait for notification handle 1, receive a call from a dead caller,
 //!      require REPLY to consume its capability and return ERR_NOENT.
@@ -84,6 +85,30 @@ pub extern "C" fn service_main(arg: usize) -> ! {
     // obtains another handle later; here ERR_BADF is the expected stale cap.
     if syscall(SYS_REPLY, reply, answer.as_ptr() as usize, 0, 0) != ERR_BADF {
         exit(6);
+    }
+    if arg == 3 {
+        for _ in 1..3 {
+            let next = syscall(
+                SYS_RECV_REPLY,
+                0,
+                request.as_mut_ptr() as usize,
+                12,
+                0,
+            );
+            if next <= 0 {
+                exit(9);
+            }
+            let handle = next as usize;
+            answer[0] = request[0].wrapping_add(1);
+            answer[1] = REPLY_MAGIC;
+            answer[2] = request[2] ^ 0x55aa_55aa_1234_5678;
+            if syscall(SYS_REPLY, handle, answer.as_ptr() as usize, 0, 0) != 0 {
+                exit(10);
+            }
+            if syscall(SYS_REPLY, handle, answer.as_ptr() as usize, 0, 0) != ERR_BADF {
+                exit(11);
+            }
+        }
     }
     exit(0)
 }
