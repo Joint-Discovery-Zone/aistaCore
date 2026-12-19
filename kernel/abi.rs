@@ -104,6 +104,9 @@ pub const SYS_TEST_FAULT: usize = 40;
 /// Resolve a non-empty local slot to a fresh generation-tagged handle.
 /// `a0` is the slot/index; deleting/reusing a slot still invalidates old tags.
 pub const SYS_CAP_RESOLVE: usize = 41;
+/// Nonblocking transfer of one or more generation-tagged capabilities.
+/// Arguments match SYS_CAP_SEND except a2 points to little-endian u64 handles.
+pub const SYS_CAP_SEND_TAGGED: usize = 42;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

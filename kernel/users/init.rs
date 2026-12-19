@@ -824,8 +824,8 @@ fn test_message_capability_transfer() {
     let recv0 = load_task(CAP_RECEIVER_IMG, 0);
     expect_eq(syscall(SYS_CAP_GRANT, recv0.1, 0, ep, RIGHT_RECV), 0, "grant caps receiver 0");
     let n1 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 1");
-    let handles = [n1 as u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, handles.as_ptr() as usize, 1), 0, "send one cap");
+    let handles = [n1 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, handles.as_ptr() as usize, 1), 0, "send one cap");
     // Moving, not copying: the sender's slot is invalid immediately.
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n1, 1, 0, 0), ERR_BADF, "moved cap leaves sender");
     start_task(recv0.1, "start caps receiver 0");
@@ -843,8 +843,8 @@ fn test_message_capability_transfer() {
     expect_eq(syscall(SYS_CAP_GRANT, recv1.1, 0, ep, RIGHT_RECV), 0, "grant caps receiver 1");
     let n2 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 2");
     let n3 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 3");
-    let pair = [n2 as u16, n3 as u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, pair.as_ptr() as usize, 2), 0, "send two caps");
+    let pair = [n2 as u64, n3 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, pair.as_ptr() as usize, 2), 0, "send two caps");
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n2, 1, 0, 0), ERR_BADF, "first moved cap gone");
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n3, 1, 0, 0), ERR_BADF, "second moved cap gone");
     start_task(recv1.1, "start caps receiver 1");
@@ -862,8 +862,8 @@ fn test_message_capability_transfer() {
     expect_eq(syscall(SYS_SEND, ep, msg.as_ptr() as usize, 0, 0), 0, "fill caps queue 1");
     expect_eq(syscall(SYS_SEND, ep, msg.as_ptr() as usize, 0, 0), 0, "fill caps queue 2");
     let n4 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 4");
-    let one = [n4 as u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_AGAIN, "full queue rejects cap send");
+    let one = [n4 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_AGAIN, "full queue rejects cap send");
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 1, 0, 0), 0, "cap survives full queue");
     let mut word = 0u64;
     expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 1, 0), 0, "cap wait after full queue");
@@ -871,15 +871,15 @@ fn test_message_capability_transfer() {
     let mut drain = [0u64; 4];
     expect_eq(syscall(SYS_RECV, ep, drain.as_mut_ptr() as usize, 0, 0), 0, "drain plain 1");
     expect_eq(syscall(SYS_RECV, ep, drain.as_mut_ptr() as usize, 0, 0), 0, "drain plain 2");
-    let bad = [n4 as u16, 63u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, bad.as_ptr() as usize, 2), ERR_BADF, "invalid second source rolls back first");
-    let twice = [n4 as u16, n4 as u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, twice.as_ptr() as usize, 2), ERR_INVAL, "duplicate source rejected");
+    let bad = [n4 as u64, 63u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, bad.as_ptr() as usize, 2), ERR_BADF, "invalid second source rolls back first");
+    let twice = [n4 as u64, n4 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, twice.as_ptr() as usize, 2), ERR_INVAL, "duplicate source rejected");
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 2, 0, 0), 0, "cap survives invalid sends");
     expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 2, 0), 0, "cap wait after invalid sends");
     if word != 2 { fail("cap bit after invalid sends"); }
     let child = must(syscall(SYS_DERIVE, n4, RIGHT_WAIT, 0, 0), "derive child cap");
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_BADF, "non-leaf capability not transferred");
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, one.as_ptr() as usize, 1), ERR_BADF, "non-leaf capability not transferred");
     expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 4, 0, 0), 0, "parent survives leaf rejection");
     expect_eq(syscall(SYS_NOTIFY_WAIT, n4, &mut word as *mut u64 as usize, 4, 0), 0, "parent wait after leaf rejection");
     if word != 4 { fail("parent bit after leaf rejection"); }
@@ -891,8 +891,8 @@ fn test_message_capability_transfer() {
     // references without leaking or leaving the notification usable.
     let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "caps discard endpoint");
     let n5 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "caps notify 5");
-    let last = [n5 as u16];
-    expect_eq(syscall(SYS_CAP_SEND, ep, msg.as_ptr() as usize, last.as_ptr() as usize, 1), 0, "queue cap for discard");
+    let last = [n5 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep, msg.as_ptr() as usize, last.as_ptr() as usize, 1), 0, "queue cap for discard");
     delete_cap(ep, "delete endpoint with cap in transit");
     done("capability transfer move, atomic receive failures, rollback and discard");
 }
@@ -1408,10 +1408,10 @@ fn test_sdk_kv_service_and_recovery() {
         "derive control channel send handle",
     );
     let envelope = [0x4b56_5245_434f_5632u64, 1, 0, 0];
-    let moved = [new_send as u16];
+    let moved = [new_send as u64];
     expect_eq(
         syscall(
-            SYS_CAP_SEND,
+            SYS_CAP_SEND_TAGGED,
             control_send,
             envelope.as_ptr() as usize,
             moved.as_ptr() as usize,

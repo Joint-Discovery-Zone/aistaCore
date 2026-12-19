@@ -405,3 +405,10 @@
 - 任务索引复用会从 `CAP_STAMPS[slot]` 清空该新 TCB 行，避免旧任务 stamps 使新任务的首次安装裸槽失效。兼容策略：裸槽号仅 stamp==1 时接受；槽复用后必须持有新标签或由本任务显式 `SYS_CAP_RESOLVE(slot)` 获取新标签，旧标签不能被解析复活。实际调试依次修正：任务 stamp 未重置导致 waiter 裸0拒绝、阻塞 RECV_REPLY 直投把编码误当槽、`sys_reply` 消费仍传 tag 导致重放没失效、`FRAME_DONATE` 仍以 tag 索引、RESOLVE 错把裸槽当句柄解码。
 - `cap_churn.rs` 增强：每轮旧标签与新创建标签不同；旧带标签信号/删除在复用后都 BADF；旧裸槽也 BADF；RESOLVE 返回新标签，删除新标签成功后重放 BADF。`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0：`RANDOM_SUITE_OK harts=[1 2 4]`；`bash scripts/regression.sh all` rc=0：smoke -smp1/2/4、stress8/8、boot 7样本。证据保存 `docs/evidence/g1/qemu-random-tagged-handles-smp4.log`。旧 `qemu-random-syscall-storm-smp4.log` 保留为修复前缺口证据。
 - 状态更新：ADR-0020 标为核心已实现；R-10/R-11 更新为核心已实现（QEMU），保留明确限制——旧首次安装裸槽兼容和 `SYS_CAP_SEND`/SDK 的 u16 原始槽数组尚未迁移为带标签传递。不能宣称全部兼容接口已完成。
+
+### Round 37：带标签能力传递迁移与实跑（a694e1f 后）
+
+- `kernel/abi.rs` 新增 `SYS_CAP_SEND_TAGGED=42`（u64 小端标签句柄数组）。`objects.rs` 提取 `finish_send_caps` 作为校验/移动/入队唯一原子尾段：tagged 路径先 `decode_handle` 每个源（原子检查全部句柄后再移动），legacy `SYS_CAP_SEND` 对 u16 源也限定 `stamp==1`，避免复用后旧裸槽移动新能力。保留旧签名供旧 ABI 首次安装兼容。
+- SDK `Cap::send_to` 改发 u64 标签并使用 42；`Receiver::receive_cap` 在 `SYS_RECV_CAPS` 成功后调用 `SYS_CAP_RESOLVE(destination)`，不再 `Cap::from_raw(slot)` 伪造世代。完整初始化测试的合法能力传递改走 tagged 接口；SDK blob/KV 服务实跑覆盖迁移后的 send_to/receive_cap。
+- `cap_churn.rs` 增加转移矩阵：每任务槽位耗尽复用后，旧标签和旧 u16 均 BADF 且当前能力保持可解析；第二代的 payload 经 tagged 发送成功并消耗源槽；在复用目的槽接收后重新安装为新标签，旧源标签与新标签不同且重放旧标签 BADF，重装句柄可删除。错误退出码33..47定位各断言。
+- 验证：`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc0 `RANDOM_SUITE_OK harts=[1 2 4]`；`bash scripts/regression.sh all` rc0（smoke -smp1/2/4、stress8/8、boot 7样本）。证据 `docs/evidence/g1/qemu-random-tagged-transfer-smp4.log`。ADR-0020/R-10/R-11/MICROKERNEL/README同步。

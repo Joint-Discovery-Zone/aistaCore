@@ -131,14 +131,13 @@ impl Cap {
     /// Transfer this capability with a one-word-bearing FIFO message to the
     /// receiver's `slot`. On failure the original capability is returned.
     pub fn send_to(self, sender: &Sender, message: &Message, slot: usize) -> core::result::Result<(), (Error, Cap)> {
-        let handles = [self.raw as u16];
-        let slots = [slot as u16];
-        let rc = raw(SYS_CAP_SEND, sender.cap.raw, message.as_ptr(), handles.as_ptr() as usize, 1);
+        let handles = [self.raw as u64];
+        let rc = raw(SYS_CAP_SEND_TAGGED, sender.cap.raw, message.as_ptr(), handles.as_ptr() as usize, 1);
         if rc == 0 {
-            // The kernel consumed the handle; prevent no action locally, but
-            // keep the ownership transition explicit in the Rust API.
+            // The kernel consumed the handle; keep the ownership transition
+            // explicit in the Rust API. The tag travels with the capability.
             core::mem::forget(self);
-            let _ = slots;
+            let _ = slot;
             Ok(())
         } else {
             Err((Error::from_rc(rc), self))
@@ -226,7 +225,11 @@ impl Receiver {
             1,
         );
         if rc == 1 {
-            Ok(Cap::from_raw(slot))
+            // RECV_CAPS installs at the requested raw destination slot and
+            // advances that slot's generation. Resolve the resulting tagged
+            // handle rather than wrapping the slot number as if it were new.
+            let installed = raw(SYS_CAP_RESOLVE, slot, 0, 0, 0);
+            if installed < 0 { Err(Error::from_rc(installed)) } else { Ok(Cap::from_raw(installed as usize)) }
         } else if rc == 0 {
             Err(Error::Invalid)
         } else {

@@ -1983,63 +1983,76 @@ unsafe fn cap_transferable_locked(cur: usize, slot: usize) -> bool {
 /// queue checks happen before any capability is moved. On success each moved
 /// capability's reference is owned by the queued message; on every error the
 /// sender, endpoint and object reference counts remain untouched.
-unsafe fn sys_send_caps(
-    cur: usize,
-    handle: usize,
-    msg_ptr: usize,
-    handles_ptr: usize,
-    count: usize,
-) -> isize {
-    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_SEND as u32) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    if count > MAX_MSG_CAPS {
-        return ERR_INVAL;
-    }
-    let Some(root) = task_root(cur) else { return ERR_FAULT };
-    let mut msg = EMPTY_MSG;
-    if copy_from_user(root, msg_ptr, &mut msg.bytes).is_err() {
-        return ERR_FAULT;
-    }
-    let mut handles = [0u16; MAX_MSG_CAPS];
-    if count != 0 {
-        let mut raw = [0u8; 2 * MAX_MSG_CAPS];
-        if copy_from_user(root, handles_ptr, &mut raw[..count * 2]).is_err() {
-            return ERR_FAULT;
-        }
-        for i in 0..count {
-            handles[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
-        }
-    }
-    for i in 0..count {
-        if handles[i] as usize >= MAX_CAPS || !cap_transferable_locked(cur, handles[i] as usize) {
+unsafe fn finish_send_caps(cur: usize, ep: usize, mut msg: Message, slots: &[u16]) -> isize {
+    for i in 0..slots.len() {
+        let slot = slots[i] as usize;
+        if slot >= MAX_CAPS || !cap_transferable_locked(cur, slot) {
             return ERR_BADF;
         }
         for j in 0..i {
-            if handles[j] == handles[i] {
-                return ERR_INVAL;
-            }
+            if slots[j] == slots[i] { return ERR_INVAL; }
         }
     }
-    let ep = cap.idx as usize;
     if ((*endpoint_ptr(ep)).count as usize) >= MSG_DEPTH {
         return ERR_AGAIN;
     }
     // No fallible operation remains. Move capabilities into the message and
     // enqueue it as one atomic kernel critical section.
-    msg.caps_count = count as u8;
-    for i in 0..count {
-        let moved = cap_take_locked(cur, handles[i] as usize);
-        msg.caps[i] = TransferredCap {
-            kind: moved.kind,
-            idx: moved.idx,
-            gen: moved.gen,
-            rights: moved.rights,
-        };
+    msg.caps_count = slots.len() as u8;
+    for i in 0..slots.len() {
+        let moved = cap_take_locked(cur, slots[i] as usize);
+        msg.caps[i] = TransferredCap { kind: moved.kind, idx: moved.idx, gen: moved.gen, rights: moved.rights };
     }
     ep_push_back(ep, msg);
     0
+}
+
+unsafe fn sys_send_caps(cur: usize, handle: usize, msg_ptr: usize, handles_ptr: usize, count: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_SEND as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if count > MAX_MSG_CAPS { return ERR_INVAL; }
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    let mut msg = EMPTY_MSG;
+    if copy_from_user(root, msg_ptr, &mut msg.bytes).is_err() { return ERR_FAULT; }
+    let mut slots = [0u16; MAX_MSG_CAPS];
+    if count != 0 {
+        let mut raw = [0u8; 2 * MAX_MSG_CAPS];
+        if copy_from_user(root, handles_ptr, &mut raw[..count * 2]).is_err() { return ERR_FAULT; }
+        for i in 0..count {
+            let slot = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            // The legacy u16 form has no tag to authenticate a reused slot;
+            // retain it only for the first installation of each task slot.
+            if slot as usize >= MAX_CAPS || CAP_STAMPS[cur][slot as usize] != 1 { return ERR_BADF; }
+            slots[i] = slot;
+        }
+    }
+    finish_send_caps(cur, cap.idx as usize, msg, &slots[..count])
+}
+
+unsafe fn sys_send_caps_tagged(cur: usize, handle: usize, msg_ptr: usize, handles_ptr: usize, count: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_SEND as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if count > MAX_MSG_CAPS { return ERR_INVAL; }
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    let mut msg = EMPTY_MSG;
+    if copy_from_user(root, msg_ptr, &mut msg.bytes).is_err() { return ERR_FAULT; }
+    let mut slots = [0u16; MAX_MSG_CAPS];
+    if count != 0 {
+        let mut raw = [0u8; 8 * MAX_MSG_CAPS];
+        if copy_from_user(root, handles_ptr, &mut raw[..count * 8]).is_err() { return ERR_FAULT; }
+        for i in 0..count {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+            let encoded = u64::from_le_bytes(bytes) as usize;
+            let Some(slot) = decode_handle(cur, encoded) else { return ERR_BADF };
+            slots[i] = slot as u16;
+        }
+    }
+    finish_send_caps(cur, cap.idx as usize, msg, &slots[..count])
 }
 
 /// Nonblocking RECV_CAPS. `slot_count` must exactly match the number of
@@ -2535,6 +2548,7 @@ pub unsafe fn sys_dispatch(
         SYS_RECV_REPLY => sys_recv_reply(cur, a0, a1, a2),
         SYS_REPLY => sys_reply(cur, a0, a1),
         SYS_CAP_SEND => sys_send_caps(cur, a0, a1, a2, a3),
+        SYS_CAP_SEND_TAGGED => sys_send_caps_tagged(cur, a0, a1, a2, a3),
         SYS_RECV_CAPS => sys_recv_caps(cur, a0, a1, a2, a3),
         SYS_MMIO_CREATE => sys_mmio_create(cur, a0, a1, a2),
         SYS_MMIO_MAP => sys_mmio_map(cur, hart, a0, a1, a2, a3),
