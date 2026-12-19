@@ -308,3 +308,10 @@
 - 从基线 `a0452d6` 出发，尝试让无 Ready 任务的 hart 不再轮询 `KERNEL_LOCK`，以检验“4 核空 syscall 变慢来自空闲核锁竞争”的假设。三个实现变体（广播 IPI+本地轮询、无 IPI 原子清全部位、无 IPI 只清一个位）均以相同脚本各跑 `-smp 1/2/4` 各 3 次。
 - 结果并不一致：广播 IPI 让 4 核 RPC 中位 453–456 → 517–645 ticks、吞吐 15869–20173 → 5733–10565 calls/s，明确退化；无 IPI 清全部位使 4 核空 syscall 中位 1396 → 1146 ns，但 2 核立即通知 4484–4622 → 5080–5143 ns 变慢且 4 核样本离散；只清一个位则通知/RPC 中位普遍高于基线。首次 WFI 变体因 SIE clear 下无法可靠唤醒而超时，改为本地轮询才通过 smoke，但并未成为可接受优化。
 - 决定：不合并调度改动、不修改基线语义；保留 `BENCH_REPORT` 可配置输出入口。将假设、各变体数值、限制与拒绝理由记录于 `docs/evidence/perf/idle-wait-experiment.md`。本轮没有可宣称的性能优化成果；G6 仍需并发负载/跨核放置控制、锁剖析和经前后对照验证的改进，E3 硬件仍缺。
+
+## 2026-12-19 — G1 定向陈旧映射增量：独立地址空间共享同一帧时只对写者降权
+
+- `kernel/users/init.rs` 的 `test_targeted_stale_tlb` 新增 Case 3：两个独立 AS 将同一物理帧以 RW 映射到相同 VA；两个真实 U-mode 任务分别作为写者和读者，通过通知门确认已开始访问，随后只把写者 AS 的 PTE 降为 R。测试要求写者下一次 store 触发 fault kind=1、cause=15（not-present 类保护页故障，由硬件页表权限决定），读者保持运行并可被正常杀死（status_killed），不能被写者的降权误伤或回收。
+- 该负例覆盖共享帧/多 AS 下写者单边降权与 TLB 刷新，验证没有遗留可写别名、也没有把整个物理帧错误回收；配合原有 Case 1 活动写者 PROTECT 降权、Case 2 活动读者 UNMAP 负例。未新增内核原语，只扩展验收与串口预期（新增 1 次 fault 与 1 次 killed，普通 smoke 计数 630/5/7/4）。
+- 验证：`scripts/regression.sh smoke` 全部通过，`-smp 1/2/4` 日志均出现新 marker，`QEMU_SMOKE_OK harts=[1 2 4]`；`scripts/regression.sh stress` 以 `-smp 4` 完整通过 8/8 次，`AISTA_STRESS_OK runs=8 harts=4`。证据：`docs/evidence/g1/qemu-smoke-targeted-shared-alias.log`、`docs/evidence/g1/qemu-stress-targeted-shared-alias.log`。
+- 仍未完成 G1 目标子项：AS 销毁/撤销在活动或跨核迁移场景的定向覆盖、确定性故障注入、更多并发负例；本轮只补强共享别名降权 fault 的覆盖，不宣称 G1 完成。

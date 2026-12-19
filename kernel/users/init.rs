@@ -957,7 +957,44 @@ fn test_targeted_stale_tlb() {
     cleanup_task(pair.1, pair.0);
     delete_cap(gate, "delete tlb unmap gate");
     delete_cap(f, "delete tlb unmap frame");
-    done("targeted stale-TLB write downgrade and unmap fault on actively running tasks");
+
+    // Case 3: two independent address spaces alias one physical frame. Removing
+    // write permission from only the writer's PTE must invalidate that writer's
+    // TLB without disturbing the reader's still-valid read-only usage. This
+    // catches an implementation that merely changes PTE bits or flushes only
+    // the caller, leaving a writable shared alias cached on the writer hart.
+    let f = frame_alloc();
+    let writer = load_task(TLB_TOUCHER_IMG, 0);
+    let reader = load_task(TLB_TOUCHER_IMG, 1);
+    map_page(writer.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map shared-alias writer");
+    map_page(reader.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map shared-alias reader");
+    let wg = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb alias writer gate");
+    let rg = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb alias reader gate");
+    expect_eq(syscall(SYS_CAP_GRANT, writer.1, 0, wg, RIGHT_NOTIFY), 0, "grant alias writer gate");
+    expect_eq(syscall(SYS_CAP_GRANT, reader.1, 0, rg, RIGHT_NOTIFY), 0, "grant alias reader gate");
+    start_task(writer.1, "start shared-alias writer");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, wg, &mut word as *mut u64 as usize, 1, 0), 0, "wait shared-alias writer ready");
+    if word != 1 { fail("shared-alias writer ready bit"); }
+    start_task(reader.1, "start shared-alias reader");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, rg, &mut word as *mut u64 as usize, 1, 0), 0, "wait shared-alias reader ready");
+    if word != 1 { fail("shared-alias reader ready bit"); }
+    expect_eq(syscall(SYS_PROTECT, writer.0, VA_TOUCH, PROT_READ, 0), 0, "downgrade one shared alias");
+    let st = wait_status(writer.1);
+    if status_kind(st) != STATUS_FAULTED || (st & 0xffff_ffff) != 15 {
+        fail("writer alias did not take a store page fault after shootdown");
+    }
+    // The other AS kept a writable PTE; its reader remains schedulable and
+    // must be killable normally without being faulted by the writer's downgrade.
+    expect_eq(syscall(SYS_TASK_KILL, reader.1, 0, 0, 0), 0, "kill surviving shared-alias reader");
+    if wait_status(reader.1) != status_killed() {
+        fail("reader was disturbed by writer-only downgrade");
+    }
+    cleanup_task(writer.1, writer.0);
+    cleanup_task(reader.1, reader.0);
+    delete_cap(rg, "delete tlb alias reader gate");
+    delete_cap(wg, "delete tlb alias writer gate");
+    delete_cap(f, "delete tlb alias frame");
+    done("targeted stale-TLB write downgrade, unmap, and shared-alias writer-only downgrade fault");
 }
 
 fn test_shared_frame_independent_spaces() {
