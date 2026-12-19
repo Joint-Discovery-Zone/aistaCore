@@ -323,3 +323,8 @@
 - 仅扩展真实 QEMU 验收，没有新增/放宽内核行为；更新串口 marker 与正常负例计数为 `exited=630 faulted=5 killed=9 bad=4`（Case 3 增 1 fault，Case 3/4/5 各增 1 killed），同步 README。
 - 验证：`scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 全过 `QEMU_SMOKE_OK harts=[1 2 4]`；`scripts/regression.sh stress` rc=0，`-smp 4` 8/8 `AISTA_STRESS_OK runs=8 harts=4`。证据：`docs/evidence/g1/qemu-smoke-active-as-revoke.log`、`docs/evidence/g1/qemu-stress-active-as-revoke.log`。
 - G1 边界仍保持 pending：尚未构造任务迁移与确定性故障注入的定向用例，也未据此宣称整个并发交付完成。
+
+## 2026-12-19 — G7 文档审计（一）：清除 README 中已被实现推翻的限制
+
+- 对照当前代码、最终 smoke 计数与实施日志重写 README 的范围声明：明确 G0 完成但 v1.0 验收未完成；删除“无零拷贝共享/无 SDK/无真实 U-mode 驱动/RPC/共享帧”等已被 G2–G6 增量推翻的旧句子，改列仍然真实存在的边界（单锁、静态对象/内核栈、限定内联 IPC、驱动纵向切片、无 E3/ABI 冻结、G1 仍有任务迁移与系统化故障注入缺口）。
+- 将普通结束计数从旧基线 607/2/2/1 更正为当前实跑 630/5/9/4；标明 REQUIREMENTS 的旧行仍是初始快照，不能单独当作最新能力声明。本次仅文档修订，无内核改动；验证采用刚提交 1575834 的 smoke（1/2/4）与 stress（四核 8/8）实跑结果。

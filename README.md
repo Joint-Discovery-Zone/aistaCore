@@ -1,6 +1,6 @@
 # aistaCore
 
-aistaCore 是一个可在 QEMU RISC-V 64 `virt` 上启动的独立、`no_std` Rust 微内核。本仓库当前处于 **v1.0 路线实施中**（基线 commit `9391dc2` 自报约 v0.3）；已实现和已验证的范围以下文、[需求追踪表](docs/REQUIREMENTS.md) 与 [实施日志](docs/IMPLEMENTATION_LOG.md) 为准。
+aistaCore 是一个可在 QEMU RISC-V 64 `virt` 上启动的独立、`no_std` Rust 微内核。本仓库当前处于 **v1.0 路线实施中，尚未达到完整 v1.0 验收**；G0 已完成，G1–G6 有已合入并实跑的增量，G7 发布门尚未通过。已实现和已验证的范围严格以下文、[实施日志](docs/IMPLEMENTATION_LOG.md) 与最新复核为准；[需求追踪表](docs/REQUIREMENTS.md) 中的早期行仍保留初始快照，不能单独当作最新能力声明。
 
 内核只保留机制：Sv39 独立地址空间、物理帧与引用计数、SMP 启动/抢占与同步 TLB shootdown、可撤销能力、同步端点、一次性 Reply、原子能力随消息、通知与 PLIC 中断委托、受权限检查的设备 MMIO 能力与先认领后完成（complete）的真实 PLIC 用户中断通知。程序装载、启动策略和测试逻辑都在 U-mode 的 `init` 中实现；内核不解析 ELF，也不包含文件系统、网络协议或设备业务驱动。当前 U-mode UART 测试驱动验证受保护 MMIO、真实发送、PLIC 中断驱动和阻塞驱动死亡/解绑/重启，尚未实现设备 DMA、完整服务化或服务重启策略。
 
@@ -27,7 +27,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 
 更细的配置仍可直接调用内核脚本：`QEMU_SMP_LIST=4 bash kernel/test-qemu.sh`、`AISTA_STRESS_RUNS=5 bash scripts/regression.sh stress`。
 
-## 当前已验证（G0 基线）
+## 当前已验证范围
 
 - commit `9391dc2`：`scripts/regression.sh smoke` 退出码 0；`-smp 1`、`-smp 2`、`-smp 4` 均在线并真正执行用户任务，末尾 `QEMU_SMOKE_OK harts=[1 2 4]`。完整日志见 `docs/evidence/g0/qemu-smoke.log`。
 - 工具链：rustc 1.85.1 (4eb161250 2025-03-15)，LLVM 19.1.7；Ubuntu LLD 18.1.3；GNU Binutils objcopy 2.42；QEMU 8.2.2；OpenSBI v1.3。
@@ -35,7 +35,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 - U-mode 系统调用/RPC 微基准（`scripts/bench-ipc.sh`，经只读 `SYS_RDTIME` 读取 QEMU 虚拟时基）：`-smp 1/2/4` 各 3 次，空 `SYS_HARTID` 约 0.70–0.82 us（4 核含空闲核竞争时约 1.33–1.40 us）；同步 call/reply 每次 256 个样本的中位数约 418–456 ticks（约 41.8–45.6 us，按 100 ns/tick 换算），p95 约 528–1194 ticks、max 约 1271–7771 ticks，吞吐约 1.59–2.24 万次/秒。四核时空闲 hart 轮询使空系统调用成本上升，是后续全局锁竞争优化的基线线索；当前调度下 256 次调用仅 0–2 次由不同 hart 服务，尚不能给出纯跨核 IPC 或扩展性结论。原始 9 次运行及分布见 `docs/evidence/perf/ipc-baseline.md`；这些是 QEMU 相对数值，不是目标硬件性能。 首次针对空闲核锁竞争的三组退让实验未取得一致收益（广播 IPI 明显拖慢 4 核 RPC），未合并，详见 `docs/evidence/perf/idle-wait-experiment.md`。
 - 历史宿主消息模型 `cargo test --offline --features std --lib`：6 passed。该结果属于 E1 历史语义实验，不计入内核能力。
 
-基线 `-smp 4` 串口会包含故意负例计数 `exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2`：两个故障探针、两个被终止任务和退出码 42 的 child 是验收的一部分；脚本同时要求 `init: all checks passed` 与 `exit task=0 code=0`。
+当前 `-smp 4` 串口包含故意负例的计数 `exited=630 faulted=5 killed=9 bad=4 harts_used=4 status=2`；故障与杀死是验收的一部分，脚本同时要求目标 init 输出、`init: all checks passed` 与 `exit task=0 code=0`。
 
 G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。新增 `sdk::mem` 高层 Frame/AddressSpace：普通客户端把派生帧能力传给独立服务，双方各自映射同一物理页并原地校验/写回，再解除映射、回收页帧。用户态新增 `aista_sdk.rs` 的无 `std` 能力/同步 RPC/通知封装，以及只通过高层接口访问的固定容量 KV 资源服务和普通客户端；KV 服务在应用每次请求前同步调用独立审计服务并验证计数，证明服务之间通过真正 IPC 协作。带未完成调用的 KV 服务被杀死时客户端得到确定 `NoEntry`，随后经控制端点接收新实例的发送能力并继续工作，审计服务本身不重启。当前普通串口结束计数为 `exited=630 faulted=5 killed=9 bad=4`，均为测试套件内的正常负例。独立 `kernel/test-uart-rx.sh` 经串口 socket 向真实 16550 输入 `uart-rx:ping\n`，在 `-smp 1/2/4` 验证未来外部输入唤醒阻塞的 U-mode 驱动、回显和完整退出（日志见 `docs/evidence/g4/qemu-external-uart-rx.log`）；该套件编译时单独启用，不计入普通 smoke 计数。
 
@@ -54,10 +54,11 @@ G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/
 
 ## 当前限制（诚实范围）
 
-- 全局单自旋锁保护所有共享状态；已实现同步跨 hart TLB shootdown，但尚无锁拆分/可扩展性优化。
-- 资源主要来自固定静态 ARENA；尚无用户供给页帧/内核对象存储、共享内存对象或零拷贝大消息。
-- IPC 已支持 32 字节内联 send/recv、同步 call/reply、一次性 Reply 与最多 2 个叶能力随消息移动；尚无用户映射共享数据面的零拷贝大消息。
-- 中断已有受保护 UART MMIO、真实 U-mode 轮询/中断发送、PLIC绑定簿记与外部 RX 输入唤醒；空闲时由 S-mode 轮询 PLIC claim，尚无 SIE+WFI、多共享设备/DMA、持久驱动服务或完整服务栈。
-- 已有最小 `no_std` SDK、KV 资源服务和一次真实服务死亡/能力更换恢复；尚无服务发现、稳定版本化 ABI，未做 v1.0 冻结、生产加固或形式化验证。
+- **并发验收未关闭**：已实现同步代际跨 hart TLB shootdown、共享 AS 引用，以及 PROTECT/UNMAP/共享别名/活动 AS 生命周期/撤销的 QEMU 定向负例；仍缺任务迁移的定向覆盖、系统化故障注入与更强随机并发验证，不能把“压力通过”当作无竞态证明。
+- **性能门未关闭**：已建立 QEMU 内只读时基与空 syscall、通知、yield、call/reply 基线；尚无跨核专用负载的完整剖析，也没有带来一致收益并合入的快路径优化。E3 真实板卡数据未取得。
+- **内存来源仍是过渡实现**：用户态可取回已捐赠且仅剩所有权引用的页帧；对象存储、内核栈与消息缓冲仍是固定静态池，不是完整可替换用户供给内存服务；尚无由用户映射承载的超大消息传输对象。
+- **零拷贝边界**：共享方式是两个地址空间映射同一帧；它们是既定共享通道，不是内核替大消息复制队列做零拷贝。IPC 仍为 32 字节内联消息，Reply 与随消息能力有固定上限；不支持任意数量能力或通用 scatter/gather。
+- **驱动与服务是纵向切片**：真实 U-mode 16550 驱动验证 MMIO、PLIC 中断、RX 唤醒、死亡解绑与重启；尚无多设备共享、DMA、完整用户态驱动接口或设备服务发现。最小 SDK、KV、独立审计、恢复与共享帧示例已实跑，但尚无版本化稳定 ABI、通用资源管理器或生产级服务监督策略。
+- **内核仍是原型**：全局单锁、静态分区与固定上限保留；没有 v1.0 ABI 冻结、生产加固、形式化验证或硬件性能结论。
 
-后续 G1–G7 的推进与验收证据将持续写入追踪表与实施日志。
+G1–G7 的推进与验收证据持续写入 [实施日志](docs/IMPLEMENTATION_LOG.md)；后续文档修订应同步更新追踪表，而不是删除历史记录。
