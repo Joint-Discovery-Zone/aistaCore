@@ -393,3 +393,8 @@
 
 - 在 `28c0192`（无内核改动）连续三次执行默认 `bash kernel/test-random.sh`（`QEMU_SMP_LIST="4 4"`），三次均 rc=0，输出 `OK: deterministic-random -smp 4` 与 `RANDOM_SUITE_OK harts=[4 4]`；每次均包含伪随机参数风暴和两任务各 1024 轮合法 cap 创建/删除复用。
 - [第三次日志](evidence/g1/random-repeat-28c0192-run3.log.gz)已保存。重复通过是有限有界测试的稳定性证据，不替代 R-11 代次句柄的契约修复，也不证明无所有竞态/ABA。未修改代码，不推送。
+
+### Round 35：稳定世代句柄修复契约提议（未实现）
+
+- 新增 `docs/adr/0020-generation-tagged-handles.md`，明确 64 位受控句柄需绑定槽标签与对象 generation、系统调用集中解码、删除递增标签、接收迁移生成新标签、grant 返回通道与旧值不得自动升级；列出同槽删除复用/跨任务传递/SMP 并发旧句柄等必需负例。R-11 行链接该提议。
+- 本提交只做设计，不改 ABI、不提升 R-10/R-11 状态。实现仍需全量 syscall/SDK/init/验收迁移与实际 QEMU 通过。
