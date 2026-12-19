@@ -34,9 +34,13 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
   --emit=dep-info="$out/abi.d",link -o "$out/libaista_abi.rlib" "$repo/kernel/abi.rs"
 
 # Test payloads are built before init because init embeds their raw images.
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver kv_service kv_client init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver kv_service kv_client init; do
+  init_suite=()
+  if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
+    init_suite+=(--cfg aista_uart_rx_suite)
+  fi
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
-    "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
+    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
     --extern aista_abi="$out/libaista_abi.rlib" \
     --emit=dep-info="$out/user/$service.d",link -o "$out/user/$service.elf" \

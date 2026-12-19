@@ -272,3 +272,11 @@
 - 确定性服务死亡测试：旧服务移除在途 GET 后通过通知告知 init，然后阻塞不回复；init 杀死并回收它，客户端的在途调用实际收到 `Error::NoEntry`（不是被误判为缺失键）。客户端关闭旧发送能力；init 回收旧实例后才创建新端点与服务，把降权 send 叶子能力经控制端点交给同一存活客户端。客户端验证新实例为空，执行读写并关闭新实例，退出 0。旧回复无法写入、旧服务状态不泄漏到新实例，内核不管理服务名或恢复策略。
 - `bash scripts/regression.sh smoke`：QEMU `-smp 1/2/4` 全部通过，`QEMU_SMOKE_OK harts=[1 2 4]`；串口证实正常与恢复两个高层客户端 marker，完成计数 `exited=626 faulted=4 killed=6 bad=4`。证据 `docs/evidence/g5/qemu-sdk-kv-service-smoke.log`。
 - 这是 G5 的服务/SDK/实例失效与恢复增量。仍缺持久驱动服务及服务间协作、服务发现/名称解析接口、同一客户端的更多故障类型、共享内存接入高层 SDK、完整指南/示例版本化及 G5 全部门槛；G6/G7 和 G1/G3/G4 的其他未完成项仍在。
+
+## 2026-12-19 — G4 增量：真正等待未来外部输入、空闲 PLIC 服务与 16550 RX
+
+- 发现并修正关键空闲语义：`system_quiescent_locked` 原先把等待未来设备中断的唯一驱动与 init 一起当成死锁立即关机。THRE 发送测试的中断恰好在等待前已挂起，未暴露该问题。新增 `objects::external_wake_possible_locked`：仅当绑定 PLIC source 的通知确有等待者时，空闲 hart 持续服务自己的 PLIC context；没有可唤醒外部来源时仍报告 `AISTA_DEADLOCK`，不无限挂起错误测试。当前是 S-mode 轮询 claim 的安全过渡，不宣称已实现 SIE+WFI 空闲或 S-mode 中断入口，见 `docs/adr/0005-external-uart-rx.md`。
+- 新增 `kernel/users/uart_rx_driver.rs`：真实 U-mode 16550 接收驱动，仅获设备 MMIO 与 IRQ10 通知能力。初始化 RX FIFO/IER，报告 ready 后阻塞等待通知；唤醒后从 RBR 读取数据、经 THR 回显、禁用最终 IER 并 ACK，校验完整 13 字节 `uart-rx:ping\n` 才成功退出。内核不读 UART 数据，宿主也不通过系统调用注入数据。
+- 新增 `kernel/test-uart-rx.py`、`kernel/test-uart-rx.sh`：QEMU serial socket 控制器在观察到 ready 后向真实 UART 写入数据，持续读取完整串口直至检查回显、DONE 与干净退出。RX suite 编译门控在 `AISTA_UART_RX_SUITE=1`，普通 smoke/stress 计数不变，避免无输入后端误等。
+- 证据 `docs/evidence/g4/qemu-external-uart-rx.log`：`UART_RX_OK smp=1/2/4`、`UART_RX_SUITE_OK harts=[1 2 4]`；`docs/evidence/g4/qemu-post-rx-smoke.log`：普通 smoke 三配置通过 `QEMU_SMOKE_OK harts=[1 2 4]`，无回归。
+- 明确未完成：持久 U-mode 驱动服务、共享中断/DMA/块设备、真正 WFI 空闲与 S-mode 中断唤醒、其余 G4/G5 服务栈/G3/G1/G6/G7 仍未完成。

@@ -36,6 +36,7 @@ static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fra
 static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
 static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
 static UART_IRQ_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_irq_driver.bin"));
+static UART_RX_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_rx_driver.bin"));
 static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_service.bin"));
 static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
 
@@ -1289,6 +1290,38 @@ fn test_sdk_kv_service_and_recovery() {
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 
+fn test_external_uart_rx_interrupt() {
+    // QEMU's dedicated RX controller injects bytes only after this task has
+    // armed the 16550 and announced readiness. No syscall carries host input:
+    // each byte crosses the device MMIO page, and the waking edges are real
+    // PLIC source 10 interrupts delegated as a notification capability.
+    let irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "create RX UART irq");
+    let as_h = as_create();
+    let mmio = must(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0000, 1, 0),
+        "create RX UART MMIO",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_MAP, as_h, mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map UART into RX driver",
+    );
+    let tcb = load_into(as_h, UART_RX_DRIVER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, tcb, 0, irq, RIGHT_WAIT),
+        0,
+        "grant RX notification at driver slot 0",
+    );
+    start_task(tcb, "start external RX UART driver");
+    if wait_status(tcb) != 0 {
+        fail("external RX UART driver did not exit cleanly");
+    }
+    cleanup_task(tcb, as_h);
+    delete_cap(mmio, "delete RX UART MMIO");
+    delete_cap(irq, "delete RX UART irq binding");
+    done("host-injected UART bytes woke U-mode driver through delegated PLIC IRQ, echo verified");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1437,6 +1470,8 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_invalid_syscall_matrix();
     test_mmio_capability_and_user_uart();
     test_interrupt_driven_user_uart();
+    #[cfg(aista_uart_rx_suite)]
+    test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();
 
     log("init: all checks passed\n");

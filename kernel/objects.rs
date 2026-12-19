@@ -906,6 +906,19 @@ pub unsafe fn handle_external_irq_locked(hart: usize) {
     }
 }
 
+/// True when a sleeping task is waiting for a notification constructed from
+/// a PLIC source. Such a system is not dead: the idle loop must keep the hart
+/// alive and poll its PLIC context for the next delegated device interrupt.
+pub unsafe fn external_wake_possible_locked() -> bool {
+    for i in 0..MAX_NOTIFICATIONS {
+        let n = &*notification_ptr(i);
+        if n.used && n.irq != NO_IRQ && n.wait_q.head != NO_OBJ {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
     if bits == 0 {
         return;

@@ -35,7 +35,7 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 
 基线 `-smp 4` 串口会包含故意负例计数 `exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2`：两个故障探针、两个被终止任务和退出码 42 的 child 是验收的一部分；脚本同时要求 `init: all checks passed` 与 `exit task=0 code=0`。
 
-G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。用户态新增 `aista_sdk.rs` 的无 `std` 能力/同步 RPC/通知封装，以及只通过高层接口访问的固定容量 KV 资源服务和普通客户端；服务带未完成调用被杀死时客户端得到确定 `NoEntry`，随后经控制端点接收新实例的发送能力并继续工作。当前串口结束计数为 `exited=626 faulted=4 killed=6 bad=4`，均为测试套件内的正常负例。
+G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart），只读/读写 MMIO 授权、真实 U-mode 16550 轮询/中断发送，以及阻塞驱动被杀后的解绑与重启。用户态新增 `aista_sdk.rs` 的无 `std` 能力/同步 RPC/通知封装，以及只通过高层接口访问的固定容量 KV 资源服务和普通客户端；服务带未完成调用被杀死时客户端得到确定 `NoEntry`，随后经控制端点接收新实例的发送能力并继续工作。当前普通串口结束计数为 `exited=626 faulted=4 killed=6 bad=4`，均为测试套件内的正常负例。独立 `kernel/test-uart-rx.sh` 经串口 socket 向真实 16550 输入 `uart-rx:ping\n`，在 `-smp 1/2/4` 验证未来外部输入唤醒阻塞的 U-mode 驱动、回显和完整退出（日志见 `docs/evidence/g4/qemu-external-uart-rx.log`）；该套件编译时单独启用，不计入普通 smoke 计数。
 
 ## 仓库结构与真相来源
 
@@ -55,7 +55,7 @@ G1、G2、G3 共享帧、G4 MMIO 与 G5 最小服务栈增量的证据见 `docs/
 - 全局单自旋锁保护所有共享状态；已实现同步跨 hart TLB shootdown，但尚无锁拆分/可扩展性优化。
 - 资源主要来自固定静态 ARENA；尚无用户供给页帧/内核对象存储、共享内存对象或零拷贝大消息。
 - IPC 已支持 32 字节内联 send/recv、同步 call/reply、一次性 Reply 与最多 2 个叶能力随消息移动；尚无用户映射共享数据面的零拷贝大消息。
-- 中断只验证 PLIC 委托与绑定簿记，尚无受保护 MMIO、真实 U-mode 驱动或服务栈。
-- 没有 SDK，也没有经过验证的 v1.0 冻结 ABI，不宣称生产加固或形式化验证。
+- 中断已有受保护 UART MMIO、真实 U-mode 轮询/中断发送、PLIC绑定簿记与外部 RX 输入唤醒；空闲时由 S-mode 轮询 PLIC claim，尚无 SIE+WFI、多共享设备/DMA、持久驱动服务或完整服务栈。
+- 已有最小 `no_std` SDK、KV 资源服务和一次真实服务死亡/能力更换恢复；尚无服务发现、稳定版本化 ABI，未做 v1.0 冻结、生产加固或形式化验证。
 
 后续 G1–G7 的推进与验收证据将持续写入追踪表与实施日志。

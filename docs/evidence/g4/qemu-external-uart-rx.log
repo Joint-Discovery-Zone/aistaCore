@@ -1,0 +1,333 @@
+warning: unnecessary `unsafe` block
+  --> /home/aistaCore/kernel/users/uart_rx_driver.rs:69:9
+   |
+69 |         unsafe {
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` on by default
+
+warning: unnecessary `unsafe` block
+  --> /home/aistaCore/kernel/users/uart_rx_driver.rs:91:9
+   |
+91 |         unsafe {
+   |         ^^^^^^ unnecessary `unsafe` block
+
+warning: 2 warnings emitted
+
+warning: function `raw5` is never used
+  --> /home/aistaCore/kernel/users/aista_sdk.rs:38:4
+   |
+38 | fn raw5(n: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+   |    ^^^^
+   |
+   = note: `#[warn(dead_code)]` on by default
+
+warning: function `log_dec` is never used
+  --> /home/aistaCore/kernel/users/aista_sdk.rs:96:8
+   |
+96 | pub fn log_dec(mut value: usize) {
+   |        ^^^^^^^
+
+warning: methods `raw`, `close`, and `derive` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:123:18
+    |
+118 | impl Cap {
+    | -------- methods in this implementation
+...
+123 |     pub const fn raw(&self) -> usize {
+    |                  ^^^
+...
+127 |     pub fn close(self) {
+    |            ^^^^^
+...
+131 |     pub fn derive(&self, rights: usize) -> Result<Cap> {
+    |            ^^^^^^
+
+warning: function `authority` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:156:8
+    |
+156 | pub fn authority() -> Cap {
+    |        ^^^^^^^^^
+
+warning: function `create_endpoint` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:160:8
+    |
+160 | pub fn create_endpoint(auth: &Cap) -> Result<Cap> {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `create_notification` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:165:8
+    |
+165 | pub fn create_notification(auth: &Cap) -> Result<Notification> {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: struct `Sender` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:171:12
+    |
+171 | pub struct Sender {
+    |            ^^^^^^
+
+warning: associated items `from_cap`, `send`, and `close` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:176:18
+    |
+175 | impl Sender {
+    | ----------- associated items in this implementation
+176 |     pub const fn from_cap(cap: Cap) -> Sender {
+    |                  ^^^^^^^^
+...
+180 |     pub fn send(&self, message: &Message) -> Result<()> {
+    |            ^^^^
+...
+184 |     pub fn close(self) {
+    |            ^^^^^
+
+warning: method `receive_cap` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:202:12
+    |
+194 | impl Receiver {
+    | ------------- method in this implementation
+...
+202 |     pub fn receive_cap(&self, message: &mut Message, slot: usize) -> Result<Cap> {
+    |            ^^^^^^^^^^^
+
+warning: function `yield_now` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:221:8
+    |
+221 | pub fn yield_now() -> Result<()> {
+    |        ^^^^^^^^^
+
+warning: struct `Client` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:226:12
+    |
+226 | pub struct Client {
+    |            ^^^^^^
+
+warning: associated items `new`, `call`, and `close` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:231:18
+    |
+230 | impl Client {
+    | ----------- associated items in this implementation
+231 |     pub const fn new(sender: Sender) -> Client {
+    |                  ^^^
+...
+235 |     pub fn call(&self, request: &Message) -> Result<Message> {
+    |            ^^^^
+...
+241 |     pub fn close(self) {
+    |            ^^^^^
+
+warning: method `close` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:306:12
+    |
+291 | impl Notification {
+    | ----------------- method in this implementation
+...
+306 |     pub fn close(self) {
+    |            ^^^^^
+
+warning: enum `ReplyStatus` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:328:10
+    |
+328 |     enum ReplyStatus {
+    |          ^^^^^^^^^^^
+
+warning: struct `KvClient` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:416:16
+    |
+416 |     pub struct KvClient {
+    |                ^^^^^^^^
+
+warning: multiple associated items are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:422:22
+    |
+421 |     impl KvClient {
+    |     ------------- associated items in this implementation
+422 |         pub const fn new(sender: Sender) -> KvClient {
+    |                      ^^^
+...
+426 |         fn request(&self, op: u8, key: u64, value: u64) -> Result<ReplyStatus> {
+    |            ^^^^^^^
+...
+444 |         pub fn ping(&self) -> Result<usize> {
+    |                ^^^^
+...
+451 |         pub fn put(&self, key: u64, value: u64) -> Result<()> {
+    |                ^^^
+...
+459 |         pub fn get(&self, key: u64) -> Result<Option<u64>> {
+    |                ^^^
+...
+467 |         pub fn delete(&self, key: u64) -> Result<bool> {
+    |                ^^^^^^
+...
+475 |         pub fn shutdown(&self) -> Result<()> {
+    |                ^^^^^^^^
+...
+483 |         pub fn close(self) {
+    |                ^^^^^
+
+warning: 16 warnings emitted
+
+warning: variable does not need to be mutable
+  --> /home/aistaCore/kernel/users/kv_client.rs:53:9
+   |
+53 |     let mut store = KvClient::new(Sender::from_cap(Cap::from_raw(0)));
+   |         ----^^^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` on by default
+
+warning: function `raw5` is never used
+  --> /home/aistaCore/kernel/users/aista_sdk.rs:38:4
+   |
+38 | fn raw5(n: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+   |    ^^^^
+   |
+   = note: `#[warn(dead_code)]` on by default
+
+warning: methods `raw` and `derive` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:123:18
+    |
+118 | impl Cap {
+    | -------- methods in this implementation
+...
+123 |     pub const fn raw(&self) -> usize {
+    |                  ^^^
+...
+131 |     pub fn derive(&self, rights: usize) -> Result<Cap> {
+    |            ^^^^^^
+
+warning: function `authority` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:156:8
+    |
+156 | pub fn authority() -> Cap {
+    |        ^^^^^^^^^
+
+warning: function `create_endpoint` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:160:8
+    |
+160 | pub fn create_endpoint(auth: &Cap) -> Result<Cap> {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `create_notification` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:165:8
+    |
+165 | pub fn create_notification(auth: &Cap) -> Result<Notification> {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: method `send` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:180:12
+    |
+175 | impl Sender {
+    | ----------- method in this implementation
+...
+180 |     pub fn send(&self, message: &Message) -> Result<()> {
+    |            ^^^^
+
+warning: struct `Reply` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:247:12
+    |
+247 | pub struct Reply {
+    |            ^^^^^
+
+warning: method `send` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:252:12
+    |
+251 | impl Reply {
+    | ---------- method in this implementation
+252 |     pub fn send(self, message: &Message) -> Result<()> {
+    |            ^^^^
+
+warning: struct `Server` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:258:12
+    |
+258 | pub struct Server {
+    |            ^^^^^^
+
+warning: associated items `new` and `receive` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:264:18
+    |
+263 | impl Server {
+    | ----------- associated items in this implementation
+264 |     pub const fn new(receiver: Receiver, reply_slot: usize) -> Server {
+    |                  ^^^
+...
+268 |     pub fn receive(&self) -> Result<(Message, Reply)> {
+    |            ^^^^^^^
+
+warning: struct `Notification` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:287:12
+    |
+287 | pub struct Notification {
+    |            ^^^^^^^^^^^^
+
+warning: associated items `from_cap`, `signal`, `wait`, and `close` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:292:18
+    |
+291 | impl Notification {
+    | ----------------- associated items in this implementation
+292 |     pub const fn from_cap(cap: Cap) -> Notification {
+    |                  ^^^^^^^^
+...
+296 |     pub fn signal(&self, bits: u64) -> Result<()> {
+    |            ^^^^^^
+...
+300 |     pub fn wait(&self, bits: u64) -> Result<u64> {
+    |            ^^^^
+...
+306 |     pub fn close(self) {
+    |            ^^^^^
+
+warning: constant `ST_BAD` is never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:326:11
+    |
+326 |     const ST_BAD: u64 = 4;
+    |           ^^^^^^
+
+warning: struct `Entry` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:335:12
+    |
+335 |     struct Entry {
+    |            ^^^^^
+
+warning: struct `KvStore` is never constructed
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:341:16
+    |
+341 |     pub struct KvStore {
+    |                ^^^^^^^
+
+warning: associated items `new`, `position`, `response`, and `handle` are never used
+   --> /home/aistaCore/kernel/users/aista_sdk.rs:347:22
+    |
+346 |     impl KvStore {
+    |     ------------ associated items in this implementation
+347 |         pub const fn new() -> KvStore {
+    |                      ^^^
+...
+351 |         fn position(&self, key: u64) -> Option<usize> {
+    |            ^^^^^^^^
+...
+360 |         fn response(code: u64, status: u64, value: u64) -> Message {
+    |            ^^^^^^^^
+...
+366 |         pub fn handle(&mut self, request: &Message) -> (Message, bool) {
+    |                ^^^^^^
+
+warning: 17 warnings emitted
+
+warning: function `as_busy_other_hart` is never used
+   --> /home/aistaCore/kernel/main.rs:514:22
+    |
+514 | pub(crate) unsafe fn as_busy_other_hart(as_idx: usize, cur_hart: usize, cur_task: usize) -> Option<usize> {
+    |                      ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+
+warning: 1 warning emitted
+
+built: /home/aistaCore/target/qemu/kernel/kernel.elf and init/echo/probe/child/waiter/spinner images
+UART_RX_OK smp=1 payload=b'uart-rx:ping\n' delegated_irq=10
+UART_RX_OK smp=2 payload=b'uart-rx:ping\n' delegated_irq=10
+UART_RX_OK smp=4 payload=b'uart-rx:ping\n' delegated_irq=10
+UART_RX_SUITE_OK harts=[1 2 4]

@@ -698,7 +698,14 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
                 return frame;
             }
             if system_quiescent_locked() {
-                finish_locked();
+                // A driver blocked on its IRQ notification is asleep, not
+                // deadlocked. The idle hart services its own PLIC context
+                // until a delegated device interrupt wakes that waiter.
+                if objects::external_wake_possible_locked() {
+                    objects::handle_external_irq_locked(hart);
+                } else {
+                    finish_locked();
+                }
             }
             if !on_idle_root {
                 switch_address_space(kernel_root());
