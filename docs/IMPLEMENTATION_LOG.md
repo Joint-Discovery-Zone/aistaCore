@@ -315,3 +315,11 @@
 - 该负例覆盖共享帧/多 AS 下写者单边降权与 TLB 刷新，验证没有遗留可写别名、也没有把整个物理帧错误回收；配合原有 Case 1 活动写者 PROTECT 降权、Case 2 活动读者 UNMAP 负例。未新增内核原语，只扩展验收与串口预期（新增 1 次 fault 与 1 次 killed，普通 smoke 计数 630/5/7/4）。
 - 验证：`scripts/regression.sh smoke` 全部通过，`-smp 1/2/4` 日志均出现新 marker，`QEMU_SMOKE_OK harts=[1 2 4]`；`scripts/regression.sh stress` 以 `-smp 4` 完整通过 8/8 次，`AISTA_STRESS_OK runs=8 harts=4`。证据：`docs/evidence/g1/qemu-smoke-targeted-shared-alias.log`、`docs/evidence/g1/qemu-stress-targeted-shared-alias.log`。
 - 仍未完成 G1 目标子项：AS 销毁/撤销在活动或跨核迁移场景的定向覆盖、确定性故障注入、更多并发负例；本轮只补强共享别名降权 fault 的覆盖，不宣称 G1 完成。
+
+## 2026-12-19 — G1 定向生命周期增量：活动地址空间引用与委派能力撤销
+
+- `kernel/users/init.rs` 的 `test_targeted_stale_tlb` 新增 Case 4：活动 U-mode 读者持续读取期间，init 主动删除自己持有的 AS cap，只保留任务的 TCB 引用；此时 `SYS_FRAME_WRITE` 仍成功，随后杀死任务必须得到 `status_killed`，证明 AS 没有因调用者句柄消失而提前销毁。任务退出释放最后一个 AS 引用后，旧 AS 的 PTE 引用归还，但 init 的 frame cap 仍持有物理帧；把该帧映射进全新 AS、解除映射并回收成功，验证销毁顺序与帧引用单调归还。
+- 新增 Case 5：把 frame 的只读委派能力授给正在读同一映射的 U-mode 读者，随后由 init 对根 frame cap 执行 `SYS_REVOKE`。测试确认撤销后帧仍可写（根 cap 与 PTE 钉住帧）、读者的现存映射不受影响，任务仍可被正常杀死（不是 fault）；证明撤销委派 cap 不会错误拆除已建立并独立持有引用的映射。
+- 仅扩展真实 QEMU 验收，没有新增/放宽内核行为；更新串口 marker 与正常负例计数为 `exited=630 faulted=5 killed=9 bad=4`（Case 3 增 1 fault，Case 3/4/5 各增 1 killed），同步 README。
+- 验证：`scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 全过 `QEMU_SMOKE_OK harts=[1 2 4]`；`scripts/regression.sh stress` rc=0，`-smp 4` 8/8 `AISTA_STRESS_OK runs=8 harts=4`。证据：`docs/evidence/g1/qemu-smoke-active-as-revoke.log`、`docs/evidence/g1/qemu-stress-active-as-revoke.log`。
+- G1 边界仍保持 pending：尚未构造任务迁移与确定性故障注入的定向用例，也未据此宣称整个并发交付完成。

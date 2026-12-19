@@ -56,7 +56,7 @@ for harts in $smp_list; do
     "init: call, one-shot reply, forged/replayed reply, server death and caller cancel, 3 rounds passed" \
     "init: capability transfer move, atomic receive failures, rollback and discard passed" \
     "init: shared frame zero-copy aliases, read-only downgrade, unmap/remap and lifetime passed" \
-    "init: targeted stale-TLB write downgrade, unmap, and shared-alias writer-only downgrade fault passed" \
+    "init: targeted stale-TLB downgrade, unmap, shared-alias and active AS/cap lifetime fault passed" \
     "init: independent address spaces share one frame with cross-hart stores observed by both tasks passed" \
     "init: task wait cycle rejected with ERR_BUSY and first waiter wakes with normal exit status passed" \
     "init: user frame donation rejects alias and live-PTE pins, transfers sole ownership and feeds reusable bank passed" \
@@ -77,7 +77,7 @@ for harts in $smp_list; do
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "AISTA_DONE exited=630 faulted=5 killed=7 bad=4 harts_used="
+    "AISTA_DONE exited=630 faulted=5 killed=9 bad=4 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -94,7 +94,7 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=630 faulted=5 killed=7 bad=4 harts_used="
+  prefix="AISTA_DONE exited=630 faulted=5 killed=9 bad=4 harts_used="
   case "$done_line" in
     "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;

@@ -994,7 +994,58 @@ fn test_targeted_stale_tlb() {
     delete_cap(rg, "delete tlb alias reader gate");
     delete_cap(wg, "delete tlb alias writer gate");
     delete_cap(f, "delete tlb alias frame");
-    done("targeted stale-TLB write downgrade, unmap, and shared-alias writer-only downgrade fault");
+
+    // Case 4: the task owns the only AS capability after init drops its handle
+    // while the task is actively reading. The TCB reference must keep both AS
+    // and its pinned frame alive; killing the task retires the AS, but init's
+    // frame capability must still pin the frame for a fresh AS mapping.
+    let f = frame_alloc();
+    let pair = load_task(TLB_TOUCHER_IMG, 1);
+    map_page(pair.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map as-drop reader");
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb as-drop gate");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 0, gate, RIGHT_NOTIFY), 0, "grant as-drop gate");
+    start_task(pair.1, "start as-drop reader");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait as-drop reader ready");
+    if word != 1 { fail("as-drop reader ready bit"); }
+    delete_cap(pair.0, "drop init AS cap while active reader uses it");
+    let marker = 0x51a7_7e57u64;
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "frame stays pinned after init AS handle drop");
+    expect_eq(syscall(SYS_TASK_KILL, pair.1, 0, 0, 0), 0, "kill reader owning last AS handle");
+    if wait_status(pair.1) != status_killed() {
+        fail("active AS was destroyed before its last task reference dropped");
+    }
+    delete_cap(pair.1, "delete as-drop TCB");
+    delete_cap(gate, "delete tlb as-drop gate");
+    // The destroyed AS released its PTE references; the frame cap alone now
+    // pins the frame and can be mapped into a brand-new address space.
+    let fresh_as = as_create();
+    map_page(fresh_as, f, VA_DATA2, PROT_READ, "remap frame after old AS destruction");
+    expect_eq(syscall(SYS_UNMAP, fresh_as, VA_DATA2, 0, 0), 0, "unmap frame after old AS destruction");
+    delete_cap(fresh_as, "delete remap AS");
+    delete_cap(f, "delete as-drop frame");
+
+    // Case 5: revoking a delegated frame capability from a running reader
+    // removes the cap but cannot invalidate an already-established PTE or
+    // release the frame while that PTE and init's root cap hold references.
+    let f = frame_alloc();
+    let pair = load_task(TLB_TOUCHER_IMG, 1);
+    map_page(pair.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map revoke reader");
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "tlb revoke gate");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 0, gate, RIGHT_NOTIFY), 0, "grant revoke gate");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 1, f, RIGHT_READ), 1, "grant delegated frame cap to active reader");
+    start_task(pair.1, "start revoke reader");
+    expect_eq(syscall(SYS_NOTIFY_WAIT, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait revoke reader ready");
+    if word != 1 { fail("revoke reader ready bit"); }
+    expect_eq(syscall(SYS_REVOKE, f, 0, 0, 0), 0, "revoke delegated frame cap while reader active");
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &marker as *const u64 as usize, 8, 0), 0, "frame remains live after delegated cap revoke");
+    expect_eq(syscall(SYS_TASK_KILL, pair.1, 0, 0, 0), 0, "kill reader after delegated cap revoke");
+    if wait_status(pair.1) != status_killed() {
+        fail("delegated-cap revoke disturbed an established live mapping");
+    }
+    cleanup_task(pair.1, pair.0);
+    delete_cap(gate, "delete tlb revoke gate");
+    delete_cap(f, "delete revoked-delegate frame");
+    done("targeted stale-TLB downgrade, unmap, shared-alias and active AS/cap lifetime fault");
 }
 
 fn test_shared_frame_independent_spaces() {
