@@ -217,3 +217,11 @@
 - 扩展用户 `test_frame_donation_and_reuse`：删除能力别名后创建空地址空间并把唯一帧句柄映射到 `VA_DATA3`；此时仅一个能力句柄，但 PTE 也持有帧引用。`SYS_FRAME_DONATE` 必须返回 `ERR_BUSY`，捐赠失败后原句柄仍可 `SYS_FRAME_WRITE`；随后成功解映射、释放空 AS、再捐赠成功且旧句柄失效，之后仍执行 32 轮回收复用。
 - 该负例覆盖“能力别名不是唯一引用”的盲点，验证映射生命周期与捐赠转移在失败时原子回滚。
 - `bash scripts/regression.sh smoke`：QEMU `-smp 1/2/4` 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`；计数 `exited=618 faulted=4 killed=4 bad=3`。证据 `docs/evidence/g3/qemu-smoke-frame-donation-pin.log`。
+
+## 2026-12-19 — G1 修复：UNMAP 必须先完成 shootdown 再释放帧引用
+
+- 审计 `kernel/objects.rs::sys_unmap` 发现真实回收顺序缺陷：旧实现先从页表取回物理页并 `frame_ref_dec`，随后才调用 `tlb_shootdown_locked`。`frame_ref_dec` 在最后一个引用归零时立即把帧标为可分配；锁释放后其他 hart 可分配、清零并重新交付该帧，而目标 hart 仍可能缓存旧用户映射，造成陈旧写/读窗口。
+- 修复：先执行同步 `tlb_shootdown_locked(hart)`（包含本地刷新、IPI 与全部在线目标 ACK），之后再释放该 PTE 的帧引用。持锁期间帧保持已分配状态，因此等待 ACK 不会被复用者提前覆盖；失败/提前返回的路径不改引用。AS 最终销毁路径已采用“先 shootdown 再 destroy”的同类顺序。
+- 同步回归 `bash scripts/regression.sh smoke`：-smp 1/2/4 全过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 exited=618 faulted=4 killed=4 bad=3，证据 `docs/evidence/g1/qemu-smoke-unmap-reclaim-order.log`。
+- 压力回归 `bash scripts/regression.sh stress`：8/8 轮独立 -smp4 全过，`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g1/qemu-stress-unmap-reclaim-order.log`。
+- 现有测试只能证明修复后全契约/压力通过；该顺序竞态没有被旧测试确定性触发，仍需专门的注入/调度证据，G1 不因此标为全部完成。

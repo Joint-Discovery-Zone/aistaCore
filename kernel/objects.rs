@@ -1435,13 +1435,15 @@ unsafe fn sys_unmap(cur: usize, hart: usize, as_handle: usize, va: usize) -> isi
     let Some((pa, _old)) = unmap_user(root, va) else {
         return ERR_NOENT;
     };
+    // Retire remote translations before dropping the PTE's reference. If
+    // this was the last reference, frame_ref_dec returns the frame to the
+    // allocator immediately; reclaiming it before shootdown completes would
+    // let another task zero or reuse it while a stale user TLB entry remains.
+    crate::tlb_shootdown_locked(hart);
     let ppn = page_index(pa);
     if ppn < ARENA_PAGES && PAGE_USED[ppn] && PAGE_IS_FRAME[ppn] {
         frame_ref_dec(ppn);
     }
-    // The frame reference is dropped above, but the arena page is not reused
-    // until every hart has invalidated its cached translation of this VA.
-    crate::tlb_shootdown_locked(hart);
     0
 }
 
