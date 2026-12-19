@@ -30,6 +30,7 @@ static NOTIFY_MASK_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/noti
 static REPLIER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/replier.bin"));
 static CALLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/caller.bin"));
 static CAP_RECEIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_receiver.bin"));
+static SHARED_FRAME_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/shared_frame.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -871,6 +872,27 @@ fn test_message_capability_transfer() {
     done("capability transfer move, atomic receive failures, rollback and discard");
 }
 
+fn test_shared_frame_zero_copy() {
+    let rw = PROT_READ | PROT_WRITE;
+    let f = frame_alloc();
+    let pair = load_task(SHARED_FRAME_IMG, 0);
+    // Service gets its own AS handle in slot 1 and a derived frame capability
+    // in slot 2. init retains the original frame capability.
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 1, pair.0, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT), 1, "grant own as to shared frame task at slot 1");
+    expect_eq(syscall(SYS_CAP_GRANT, pair.1, 2, f, rw), 2, "grant frame to shared frame task at slot 2");
+    start_task(pair.1, "start shared frame task");
+    if wait_status(pair.1) != 0 {
+        fail("shared frame aliases, protect downgrade, unmap and remap failed");
+    }
+    // The task's exit unmapped its aliases, but init's frame capability still
+    // owns the frame and can write it through the kernel copy path.
+    let value = 0x1234_5678_9abc_def0u64;
+    expect_eq(syscall(SYS_FRAME_WRITE, f, &value as *const u64 as usize, 8, 0), 0, "frame survives task exit");
+    cleanup_task(pair.1, pair.0);
+    delete_cap(f, "delete shared frame");
+    done("shared frame zero-copy aliases, read-only downgrade, unmap/remap and lifetime");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -977,6 +999,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_notification_masks_and_multi_waiter();
     test_call_and_one_shot_reply();
     test_message_capability_transfer();
+    test_shared_frame_zero_copy();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");

@@ -34,7 +34,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
   --emit=dep-info="$out/abi.d",link -o "$out/libaista_abi.rlib" "$repo/kernel/abi.rs"
 
 # Test payloads are built before init because init embeds their raw images.
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame init; do
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
     "${common[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \

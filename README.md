@@ -2,7 +2,7 @@
 
 aistaCore 是一个可在 QEMU RISC-V 64 `virt` 上启动的独立、`no_std` Rust 微内核。本仓库当前处于 **v1.0 路线实施中**（基线 commit `9391dc2` 自报约 v0.3）；已实现和已验证的范围以下文、[需求追踪表](docs/REQUIREMENTS.md) 与 [实施日志](docs/IMPLEMENTATION_LOG.md) 为准。
 
-内核只保留机制：Sv39 独立地址空间、物理帧与引用计数、SMP 启动/抢占、可撤销能力、同步端点、通知与 PLIC 中断委托。程序装载、启动策略和测试逻辑都在 U-mode 的 `init` 中实现；内核不解析 ELF，也不包含文件系统、网络协议或设备业务驱动。
+内核只保留机制：Sv39 独立地址空间、物理帧与引用计数、SMP 启动/抢占与同步 TLB shootdown、可撤销能力、同步端点、一次性 Reply、原子能力随消息、通知与 PLIC 中断委托。程序装载、启动策略和测试逻辑都在 U-mode 的 `init` 中实现；内核不解析 ELF，也不包含文件系统、网络协议或设备业务驱动。
 
 ## 快速开始
 
@@ -35,6 +35,8 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 
 基线 `-smp 4` 串口会包含故意负例计数 `exited=607 faulted=2 killed=2 bad=1 harts_used=4 status=2`：两个故障探针、两个被终止任务和退出码 42 的 child 是验收的一部分；脚本同时要求 `init: all checks passed` 与 `exit task=0 code=0`。
 
+G1、G2 与 G3 共享帧增量的证据见 `docs/IMPLEMENTATION_LOG.md`：当前 `bash scripts/regression.sh smoke` 在 QEMU `-smp 1/2/4` 通过，包含同步 TLB shootdown 与资源耗尽、通知掩码/多等待者、三轮回调、一次性 Reply 的伪造/重放/取消、原子能力随消息（含跨 hart）。当前串口结束计数为 `exited=615 faulted=2 killed=3 bad=1`，均为测试套件内的正常负例。
+
 ## 仓库结构与真相来源
 
 | 路径 | 说明 |
@@ -50,9 +52,9 @@ RUSTC=/path/to/rustc-1.85.1 AISTA_NONE_SYSROOT="$PWD/vendor/rust-std-1.85.1" \
 
 ## 当前限制（诚实范围）
 
-- 全局单自旋锁保护所有共享状态；尚未实现跨 hart TLB shootdown。
+- 全局单自旋锁保护所有共享状态；已实现同步跨 hart TLB shootdown，但尚无锁拆分/可扩展性优化。
 - 资源主要来自固定静态 ARENA；尚无用户供给页帧/内核对象存储、共享内存对象或零拷贝大消息。
-- IPC 仅内联 32 字节 send/recv，尚无 call/reply/reply_recv、一次性 Reply 或能力随消息传递。
+- IPC 已支持 32 字节内联 send/recv、同步 call/reply、一次性 Reply 与最多 2 个叶能力随消息移动；尚无用户映射共享数据面的零拷贝大消息。
 - 中断只验证 PLIC 委托与绑定簿记，尚无受保护 MMIO、真实 U-mode 驱动或服务栈。
 - 没有 SDK，也没有经过验证的 v1.0 冻结 ABI，不宣称生产加固或形式化验证。
 

@@ -636,6 +636,44 @@ unsafe fn cap_alloc_locked(
     slot as isize
 }
 
+/// Install a capability at an explicit receiver-chosen slot. Used by
+/// SYS_CAP_GRANT and in-transit transfer so the API's slot contract is exact
+/// even when lower-numbered slots are free.
+unsafe fn cap_alloc_at_locked(
+    task: usize,
+    slot: usize,
+    kind: u8,
+    idx: usize,
+    gen: u16,
+    rights: u32,
+    parent: (u16, u16, u32),
+    add_ref: bool,
+) -> isize {
+    if slot >= MAX_CAPS {
+        return ERR_INVAL;
+    }
+    if (*task_ptr(task)).caps[slot].valid {
+        return ERR_BUSY;
+    }
+    if add_ref {
+        obj_ref_inc(kind, idx);
+    }
+    // Allocate the stamp before exposing the slot as valid.
+    let _ = bump_stamp(task, slot);
+    let t = &mut *task_ptr(task);
+    t.caps[slot] = Cap {
+        kind,
+        valid: true,
+        idx: idx as u16,
+        gen,
+        rights,
+        parent_task: parent.0,
+        parent_slot: parent.1,
+        parent_stamp: parent.2,
+    };
+    slot as isize
+}
+
 unsafe fn cap_remove_locked(task: usize, slot: usize) -> bool {
     if task >= MAX_TASKS || slot >= MAX_CAPS {
         return false;
@@ -1245,8 +1283,9 @@ unsafe fn sys_cap_grant(
         }
     }
     let parent_stamp = CAP_STAMPS[cur][src_handle];
-    cap_alloc_locked(
+    cap_alloc_at_locked(
         target,
+        dest_slot,
         src.kind,
         src.idx as usize,
         src.gen,
@@ -1895,8 +1934,9 @@ unsafe fn sys_recv_caps(
     let mut installed = 0isize;
     for i in 0..slot_count {
         let c = msg.caps[i];
-        let slot = cap_alloc_locked(
+        let slot = cap_alloc_at_locked(
             cur,
+            slots[i] as usize,
             c.kind,
             c.idx as usize,
             c.gen,

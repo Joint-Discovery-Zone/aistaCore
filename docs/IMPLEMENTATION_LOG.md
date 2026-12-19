@@ -109,3 +109,22 @@
 - G2 收口说明：`reply_recv` 由独立 `REPLY` + `RECV_REPLY` 两原语组合实现，不额外保留看似原子
   但会扩大内核状态的合并系统调用；无阻塞能力的发送明确不提供阻塞变体。ABI 仍标为 draft v0.2，
   尚未生成独立用户头文件。
+
+## 2026-12-19 — G2 槽位契约修正；G3 增量：共享帧零拷贝与降权
+
+- 审计槽位测试时发现 `SYS_CAP_GRANT(..., dest_slot, ...)` 只检查目标槽为空，却调用“取最低空闲槽”
+  的分配器；当较低槽恰好空闲时返回值与 ABI 承诺不符。新增 `cap_alloc_at_locked`，明确在调用者/
+  接收者指定槽安装并返回该槽；GRANT 与 CAP_SEND/RECV_CAPS 均使用它。能力传送用户测试改为显式
+  接收非最低空闲槽 3、5、2，验证接收后从这些确切句柄使用通知，不再由偶然的槽编号掩盖问题。
+- G3 增量（不宣称 G3 完成）：新 `kernel/users/shared_frame.rs` 在内核静态 ARENA 帧上验证真正的
+  用户态共享映射数据面。同一物理帧在两个用户虚拟别名 VA_A/VA_B 可直接读写，写入一个别名由硬件
+  从另一别名读出，无内核消息复制。`PROTECT` 将 VA_B 降为只读后，VA_A 写入、VA_B 直接观察更新
+  （验证未误把整帧降权）；`UNMAP VA_A` 后 stale VA 的 PROTECT 返回 `ERR_NOENT`，重新 MAP 后数据
+  仍在，证明 VA_B 映射钉住帧且未提前释放；最后解除两个映射。服务退出后 init 的原始帧能力仍可写，
+  任务清理再释放该能力。该测试在 -smp4 上实际运行在 hart1（init 在 hart0），所有 UNMAP/PROTECT
+  仍经过 G1 同步 shootdown。
+- 证据：`docs/evidence/g3/qemu-smoke-shared-frame.log`，`QEMU_SMOKE_OK harts=[1 2 4]`，
+  当前串口完成计数 `exited=615 faulted=2 killed=3 bad=1`。
+- G3 仍未完成：帧与页表/对象仍需静态 ARENA，尚无用户捐赠页/内核对象存储与完整会计；共享仍仅
+  单地址空间两别名+能力授予，尚无独立地址空间共享、MMIO 能力、缺页固定/钉住接口；大消息没有
+  共享缓冲描述符数据面。下一步从把 CAP_RECEIVER 的双能力接收槽断言和用户供给帧接口开始。
