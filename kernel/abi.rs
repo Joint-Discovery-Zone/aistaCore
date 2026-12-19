@@ -75,6 +75,16 @@ pub const SYS_NOTIFY_ACK: usize = 28;
 pub const SYS_NOTIFY_WAIT_MASK: usize = 29;
 /// Poll for any of `a2` bits, equivalent to WAIT_MASK with flags=1.
 pub const SYS_NOTIFY_POLL: usize = 30;
+/// Send a request and block until its one-shot Reply capability is used:
+/// a0 endpoint, a1 request pointer, a2 reply destination pointer.
+pub const SYS_CALL: usize = 31;
+/// Receive a message; a2 selects a free local capability slot that receives
+/// the Reply capability for a call message. Returns the slot (or 0 for a
+/// normal message).
+pub const SYS_RECV_REPLY: usize = 32;
+/// Reply exactly once using a Reply capability: a0 reply handle, a1 data.
+/// The capability is consumed whether the pending caller still exists or not.
+pub const SYS_REPLY: usize = 33;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

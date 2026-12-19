@@ -26,6 +26,7 @@ pub const KIND_NOTIFICATION: u8 = 3;
 pub const KIND_AS: u8 = 4;
 pub const KIND_TASK: u8 = 5;
 pub const KIND_FRAME: u8 = 6;
+pub const KIND_REPLY: u8 = 7;
 
 pub const AUTHORITY_GEN: u16 = 1;
 
@@ -76,8 +77,10 @@ const NO_PARENT: (u16, u16, u32) = (NO_OBJ, 0, 0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Message {
     pub bytes: [u8; MESSAGE_SIZE],
+    /// Internal one-shot reply object carried only by SYS_CALL messages.
+    pub reply: u16,
 }
-pub const EMPTY_MSG: Message = Message { bytes: [0; MESSAGE_SIZE] };
+pub const EMPTY_MSG: Message = Message { bytes: [0; MESSAGE_SIZE], reply: NO_OBJ };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
@@ -89,6 +92,7 @@ pub enum TaskState {
     BlockedRecv { ep: u16, ptr: usize },
     BlockedNotify { notif: u16, ptr: usize },
     BlockedWait { tcb: u16, ptr: usize },
+    BlockedReply { reply: u16, ptr: usize },
     Dead,
 }
 
@@ -108,6 +112,8 @@ pub struct Task {
     /// Bit mask used only while BlockedNotify. Signal consumes only the
     /// intersection of this mask with the notification's pending word.
     pub wait_mask: u64,
+    /// Capability slot reserved by a receiver waiting via SYS_RECV_REPLY.
+    pub recv_reply_slot: u16,
 }
 
 pub const EMPTY_TASK: Task = Task {
@@ -123,6 +129,7 @@ pub const EMPTY_TASK: Task = Task {
     exit_status: 0,
     kill_pending: false,
     wait_mask: 0,
+    recv_reply_slot: NO_OBJ,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,11 +195,33 @@ pub const EMPTY_AS: AddressSpace = AddressSpace {
     attached: 0,
 };
 
+#[derive(Clone, Copy)]
+pub struct Reply {
+    pub used: bool,
+    pub gen: u16,
+    pub refs: u16,
+    pub replied: bool,
+    pub cancelled: bool,
+    pub caller: u16,
+    pub caller_ptr: usize,
+}
+pub const EMPTY_REPLY: Reply = Reply {
+    used: false,
+    gen: 0,
+    refs: 0,
+    replied: false,
+    cancelled: false,
+    caller: NO_OBJ,
+    caller_ptr: 0,
+};
+
 pub static mut TASKS: [Task; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
 pub static mut ENDPOINTS: [Endpoint; MAX_ENDPOINTS] = [EMPTY_ENDPOINT; MAX_ENDPOINTS];
 pub static mut NOTIFICATIONS: [Notification; MAX_NOTIFICATIONS] =
     [EMPTY_NOTIFICATION; MAX_NOTIFICATIONS];
 pub static mut ADDRESS_SPACES: [AddressSpace; MAX_AS] = [EMPTY_AS; MAX_AS];
+pub const MAX_REPLIES: usize = 32;
+pub static mut REPLIES: [Reply; MAX_REPLIES] = [EMPTY_REPLY; MAX_REPLIES];
 pub static mut CAP_STAMPS: [[u32; MAX_CAPS]; MAX_TASKS] = [[0; MAX_CAPS]; MAX_TASKS];
 
 pub static mut STATS_EXITED: usize = 0;
@@ -221,6 +250,32 @@ fn bump_stamp(t: usize, s: usize) -> u32 {
     }
 }
 
+/// Last reference to a Reply object disappeared. If the call is still pending
+/// and its caller is alive, make the failure observable instead of leaving the
+/// caller blocked forever. Normal replies and caller cancellation already
+/// detached `caller` before the final reference is dropped.
+unsafe fn reply_finalize(idx: usize) {
+    let r = &mut *reply_ptr(idx);
+    let caller = r.caller;
+    let wake_error = !r.replied && !r.cancelled && caller != NO_OBJ;
+    r.used = false;
+    r.refs = 0;
+    r.replied = false;
+    r.cancelled = false;
+    r.caller = NO_OBJ;
+    r.caller_ptr = 0;
+    if wake_error && (caller as usize) < MAX_TASKS {
+        let c = caller as usize;
+        if let TaskState::BlockedReply { reply, .. } = (*task_ptr(c)).state {
+            if reply as usize == idx && !(*task_ptr(c)).kill_pending {
+                let t = &mut *task_ptr(c);
+                t.state = TaskState::Ready;
+                t.frame.regs[10] = ERR_NOENT as usize;
+            }
+        }
+    }
+}
+
 pub unsafe fn task_ptr(idx: usize) -> *mut Task {
     (addr_of_mut!(TASKS) as *mut Task).add(idx)
 }
@@ -232,6 +287,9 @@ pub unsafe fn notification_ptr(idx: usize) -> *mut Notification {
 }
 pub unsafe fn as_ptr(idx: usize) -> *mut AddressSpace {
     (addr_of_mut!(ADDRESS_SPACES) as *mut AddressSpace).add(idx)
+}
+pub unsafe fn reply_ptr(idx: usize) -> *mut Reply {
+    (addr_of_mut!(REPLIES) as *mut Reply).add(idx)
 }
 
 /// Root page table of a live task's private address space.
@@ -334,6 +392,12 @@ pub unsafe fn obj_ref_inc(kind: u8, idx: usize) {
             (*task_ptr(idx)).refs = (*task_ptr(idx)).refs.checked_add(1).expect("task refs");
         }
         KIND_FRAME => frame_ref_inc(idx),
+        KIND_REPLY => {
+            if idx >= MAX_REPLIES || !(*reply_ptr(idx)).used {
+                panic!("reply ref_inc on free object");
+            }
+            (*reply_ptr(idx)).refs = (*reply_ptr(idx)).refs.checked_add(1).expect("reply refs");
+        }
         _ => panic!("obj_ref_inc: bad kind"),
     }
 }
@@ -350,6 +414,16 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
             if ep.refs == 0 {
                 if ep.send_q.head != NO_OBJ || ep.recv_q.head != NO_OBJ {
                     panic!("endpoint finalized with waiters");
+                }
+                // Buffered calls own a reference to their Reply object. If the
+                // endpoint can no longer deliver them (its last capability is
+                // gone), release those references; a still-waiting caller is
+                // woken with ERR_NOENT by reply_finalize().
+                for i in 0..(ep.count as usize) {
+                    let r = ep.msgs[i].reply;
+                    if r != NO_OBJ {
+                        obj_ref_dec(KIND_REPLY, r as usize);
+                    }
                 }
                 ep.used = false;
                 ep.gen = next_gen16(ep.gen);
@@ -419,6 +493,15 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
             }
         }
         KIND_FRAME => frame_ref_dec(idx),
+        KIND_REPLY => {
+            if idx >= MAX_REPLIES || !(*reply_ptr(idx)).used || (*reply_ptr(idx)).refs == 0 {
+                panic!("reply ref_dec underflow");
+            }
+            (*reply_ptr(idx)).refs -= 1;
+            if (*reply_ptr(idx)).refs == 0 {
+                reply_finalize(idx);
+            }
+        }
         _ => panic!("obj_ref_dec: bad kind"),
     }
 }
@@ -450,6 +533,10 @@ fn object_alive(cap: &Cap) -> bool {
             KIND_FRAME => {
                 let i = cap.idx as usize;
                 i < ARENA_PAGES && PAGE_USED[i] && PAGE_IS_FRAME[i] && PAGE_GEN[i] == cap.gen
+            }
+            KIND_REPLY => {
+                let i = cap.idx as usize;
+                i < MAX_REPLIES && (*reply_ptr(i)).used && (*reply_ptr(i)).gen == cap.gen
             }
             _ => false,
         }
@@ -485,6 +572,8 @@ fn allowed_rights(kind: u8) -> Option<u32> {
         KIND_AS => (RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT) as u32,
         KIND_TASK => (RIGHT_TCTL | RIGHT_GRANT) as u32,
         KIND_FRAME => (PROT_READ | PROT_WRITE | PROT_EXEC) as u32,
+        // Reply capabilities are non-derivable and non-grantable.
+        KIND_REPLY => 0,
         _ => return None,
     })
 }
@@ -789,6 +878,17 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
             wq_remove(addr_of_mut!((*notification_ptr(n)).wait_q), idx);
             obj_ref_dec(KIND_NOTIFICATION, n);
         }
+        TaskState::BlockedReply { reply, .. } => {
+            // The call message / Reply capability still owns the object. Mark
+            // this call cancelled so a later reply fails and cannot touch the
+            // dead caller; object lifetime is released with those references.
+            let r = &mut *reply_ptr(reply as usize);
+            if r.used {
+                r.cancelled = true;
+                r.caller = NO_OBJ;
+                r.caller_ptr = 0;
+            }
+        }
         _ => {}
     }
 
@@ -798,6 +898,7 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
         t.exit_status = status;
         t.kill_pending = false;
         t.wait_mask = 0;
+        t.recv_reply_slot = NO_OBJ;
         t.wait_next = NO_OBJ;
         t.wait_prev = NO_OBJ;
     }
@@ -1610,6 +1711,11 @@ unsafe fn sys_recv(cur: usize, handle: usize, ptr: usize, nonblocking: bool) -> 
     let count = (*endpoint_ptr(ep)).count;
     if count > 0 {
         let msg = (*endpoint_ptr(ep)).msgs[0];
+        if msg.reply != NO_OBJ {
+            // A call owns a pending one-shot reply. Plain receive must not
+            // consume or drop it silently; the server must use RECV_REPLY.
+            return ERR_INVAL;
+        }
         if copy_to_user(root, ptr, &msg.bytes).is_err() {
             return ERR_FAULT;
         }
@@ -1626,6 +1732,217 @@ unsafe fn sys_recv(cur: usize, handle: usize, ptr: usize, nonblocking: bool) -> 
     }
     wq_push(addr_of_mut!((*endpoint_ptr(ep)).recv_q), cur);
     obj_ref_inc(KIND_ENDPOINT, ep);
+    0
+}
+
+unsafe fn alloc_reply(cur: usize, ptr: usize) -> Option<usize> {
+    for i in 0..MAX_REPLIES {
+        let r = &mut *reply_ptr(i);
+        if !r.used {
+            r.used = true;
+            r.gen = next_gen16(r.gen);
+            r.refs = 1; // owned by the pending call message
+            r.replied = false;
+            r.cancelled = false;
+            r.caller = cur as u16;
+            r.caller_ptr = ptr;
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Synchronous request. The caller blocks until the receiver uses the
+/// unforgeable Reply capability installed by SYS_RECV_REPLY. Calls are queued
+/// in the endpoint's bounded buffer; if it is full the caller gets ERR_AGAIN
+/// without allocating a Reply or modifying the endpoint.
+unsafe fn sys_call(cur: usize, handle: usize, send_ptr: usize, recv_ptr: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_SEND as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    if !user_range_ok(root, recv_ptr, MESSAGE_SIZE, true) {
+        return ERR_FAULT;
+    }
+    let mut msg = EMPTY_MSG;
+    if copy_from_user(root, send_ptr, &mut msg.bytes).is_err() {
+        return ERR_FAULT;
+    }
+    let ep = cap.idx as usize;
+    if ((*endpoint_ptr(ep)).count as usize) >= MSG_DEPTH {
+        return ERR_AGAIN;
+    }
+    let Some(ridx) = alloc_reply(cur, recv_ptr) else { return ERR_NOMEM };
+    msg.reply = ridx as u16;
+    let rid = ridx as u16;
+    {
+        let t = &mut *task_ptr(cur);
+        t.state = TaskState::BlockedReply { reply: rid, ptr: recv_ptr };
+    }
+
+    // Direct delivery to a receiver that is already blocked in RECV_REPLY.
+    // A receiver blocked in plain RECV cannot consume a call and is left
+    // untouched; the call is buffered instead (endpoint FIFO is preserved).
+    let head = (*endpoint_ptr(ep)).recv_q.head;
+    if head != NO_OBJ {
+        let rr = head as usize;
+        let reserved = (*task_ptr(rr)).recv_reply_slot;
+        if reserved != NO_OBJ {
+            let recv_ptr = match (*task_ptr(rr)).state {
+                TaskState::BlockedRecv { ptr, .. } => ptr,
+                _ => panic!("recv queue holds wrong state"),
+            };
+            wq_pop(addr_of_mut!((*endpoint_ptr(ep)).recv_q));
+            (*task_ptr(rr)).state = TaskState::Running;
+            let ok = task_root(rr)
+                .map(|r| copy_to_user(r, recv_ptr, &msg.bytes).is_ok())
+                .unwrap_or(false);
+            let slot = if ok {
+                let r = &*reply_ptr(ridx);
+                cap_alloc_locked(
+                    rr,
+                    KIND_REPLY,
+                    ridx,
+                    r.gen,
+                    0,
+                    NO_PARENT,
+                    true,
+                )
+            } else {
+                ERR_FAULT
+            };
+            obj_ref_dec(KIND_ENDPOINT, ep);
+            if slot >= 0 {
+                {
+                    let t = &mut *task_ptr(rr);
+                    t.recv_reply_slot = NO_OBJ;
+                    t.state = TaskState::Ready;
+                    t.frame.regs[10] = slot as usize;
+                }
+                // Transfer the message's Reply reference to the new cap.
+                obj_ref_dec(KIND_REPLY, ridx);
+                return 0;
+            }
+            finish_task_locked(rr, status_fault(ERR_FAULT as usize), FinishKind::Faulted);
+            // Last message reference disappears: wake the blocked caller with
+            // ERR_NOENT instead of leaving it waiting forever.
+            obj_ref_dec(KIND_REPLY, ridx);
+            return 0;
+        }
+    }
+
+    ep_push_back(ep, msg);
+    0
+}
+
+/// Receive a normal message or a call. For a call the kernel installs the
+/// Reply capability in the caller-chosen free slot `slot` atomically with
+/// removing the message. Returns that slot number, or 0 for a normal message.
+unsafe fn sys_recv_reply(cur: usize, handle: usize, ptr: usize, slot: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_ENDPOINT, RIGHT_RECV as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if slot >= MAX_CAPS {
+        return ERR_INVAL;
+    }
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    if !user_range_ok(root, ptr, MESSAGE_SIZE, true) {
+        return ERR_FAULT;
+    }
+    if (*task_ptr(cur)).caps[slot].valid {
+        return ERR_BUSY;
+    }
+    let ep = cap.idx as usize;
+    if (*endpoint_ptr(ep)).count > 0 {
+        let msg = (*endpoint_ptr(ep)).msgs[0];
+        if copy_to_user(root, ptr, &msg.bytes).is_err() {
+            return ERR_FAULT;
+        }
+        if msg.reply != NO_OBJ {
+            let ridx = msg.reply as usize;
+            let gen = (*reply_ptr(ridx)).gen;
+            let installed = cap_alloc_locked(
+                cur,
+                KIND_REPLY,
+                ridx,
+                gen,
+                0,
+                NO_PARENT,
+                true,
+            );
+            if installed < 0 {
+                return ERR_NOMEM;
+            }
+            ep_pop_front(ep);
+            obj_ref_dec(KIND_REPLY, ridx);
+            promote_sender_locked(ep);
+            return installed;
+        }
+        ep_pop_front(ep);
+        promote_sender_locked(ep);
+        return 0;
+    }
+    {
+        let t = &mut *task_ptr(cur);
+        t.state = TaskState::BlockedRecv { ep: ep as u16, ptr };
+        t.recv_reply_slot = slot as u16;
+    }
+    wq_push(addr_of_mut!((*endpoint_ptr(ep)).recv_q), cur);
+    obj_ref_inc(KIND_ENDPOINT, ep);
+    0
+}
+
+/// Consume a one-shot Reply capability. Wrong/replayed/cancelled handles fail
+/// and cannot touch a newer Reply that happens to reuse the same slot/object.
+unsafe fn sys_reply(cur: usize, handle: usize, ptr: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_REPLY, 0) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(root) = task_root(cur) else { return ERR_FAULT };
+    let mut msg = EMPTY_MSG;
+    if copy_from_user(root, ptr, &mut msg.bytes).is_err() {
+        return ERR_FAULT;
+    }
+    let ridx = cap.idx as usize;
+    let (replied, cancelled, caller, cptr) = {
+        let r = &*reply_ptr(ridx);
+        (r.replied, r.cancelled, r.caller, r.caller_ptr)
+    };
+    if replied || cancelled || caller == NO_OBJ || caller as usize >= MAX_TASKS {
+        // Consume even a stale/cancelled capability so it cannot be replayed.
+        cap_remove_locked(cur, handle);
+        return ERR_NOENT;
+    }
+    let c = caller as usize;
+    let still_waiting = match (*task_ptr(c)).state {
+        TaskState::BlockedReply { reply, .. } => reply as usize == ridx,
+        _ => false,
+    };
+    if !still_waiting {
+        cap_remove_locked(cur, handle);
+        return ERR_NOENT;
+    }
+    {
+        let r = &mut *reply_ptr(ridx);
+        r.replied = true;
+        r.caller = NO_OBJ;
+        r.caller_ptr = 0;
+    }
+    let ok = task_root(c)
+        .map(|r| copy_to_user(r, cptr, &msg.bytes).is_ok())
+        .unwrap_or(false);
+    if ok {
+        let t = &mut *task_ptr(c);
+        t.state = TaskState::Ready;
+        t.frame.regs[10] = 0;
+    } else {
+        (*task_ptr(c)).state = TaskState::Running;
+        finish_task_locked(c, status_fault(ERR_FAULT as usize), FinishKind::Faulted);
+    }
+    cap_remove_locked(cur, handle);
     0
 }
 
@@ -1676,6 +1993,9 @@ pub unsafe fn sys_dispatch(
         SYS_SEND => sys_send(cur, a0, a1),
         SYS_RECV => sys_recv(cur, a0, a1, false),
         SYS_NB_RECV => sys_recv(cur, a0, a1, true),
+        SYS_CALL => sys_call(cur, a0, a1, a2),
+        SYS_RECV_REPLY => sys_recv_reply(cur, a0, a1, a2),
+        SYS_REPLY => sys_reply(cur, a0, a1),
         _ => ERR_NOSYS,
     }
 }

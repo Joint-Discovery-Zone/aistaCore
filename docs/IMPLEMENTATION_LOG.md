@@ -74,3 +74,20 @@
 ### 仍未完成
 - G2 其余：call/reply/reply_recv 或等价一次性 Reply、阻塞/非阻塞 send/recv 完整族、随消息能力传递及全有或全无回滚、大消息共享策略、单一来源 ABI 生成。
 - G1 目标测试与契约审计、G3–G7 均未关闭。下一步继续 G2 的调用/回复与能力传递，或先为通知新增路径补压力。
+
+## 2026-12-19 — G2 增量：同步 CALL、一次性 REPLY、取消/死亡唤醒
+
+- 新增 `SYS_CALL(31)`、`SYS_RECV_REPLY(32)`、`SYS_REPLY(33)`；独立 `KIND_REPLY` 对象（32 槽），
+  持有消息与接收方能力两种引用。Reply 不可 derive/grant，只能由 `RECV_REPLY` 内核原子安装到
+  调用方指定的空槽，服务器不能伪造或转交。
+- 调用方在请求入队或直接交付期间保持 `BlockedReply`；接收方用 `REPLY` 后变 Ready，a0=0。
+  服务器死亡/调用方被 kill 时 `finish_task` 取消挂起回复；服务器再次 REPLY 得到 `ERR_NOENT`
+  并消耗陈旧能力。重复/伪造能力返回 `ERR_BADF`，无副作用。
+- 普通 `RECV` 不会静默弹出带 Reply 的 CALL 消息（返回 `ERR_INVAL`）；端点满时 CALL 返回
+  `ERR_AGAIN`，不分配 Reply、不入队、不阻塞。
+- 新用户服务 `kernel/users/replier.rs` 与阻塞客户端 `kernel/users/caller.rs`。验证：完整 payload
+  变换、队列内 CALL、多次同核/跨核往返入口、forged/replayed reply、服务不回复退出唤醒调用方、
+  调用方阻塞时被杀后服务 REPLY 得到 `ERR_NOENT`。
+- 证据：`docs/evidence/g2/qemu-smoke-call-reply.log`（`QEMU_SMOKE_OK harts=[1 2 4]`）。
+- 仍未完成 G2：消息随带能力（全有或全无）、以及将 reply/recv 合并作为单次 syscall 的通用入口；
+  当前多轮往返由不同调用顺序覆盖，尚未加协议层客户端压力。不得标 G2 done。

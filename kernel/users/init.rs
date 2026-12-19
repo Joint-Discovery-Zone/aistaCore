@@ -27,6 +27,8 @@ static SPINNER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/spinner.
 static ECHO_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/echo.bin"));
 static PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/probe.bin"));
 static NOTIFY_MASK_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/notify_mask.bin"));
+static REPLIER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/replier.bin"));
+static CALLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/caller.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -700,6 +702,85 @@ fn test_irq_bookkeeping() {
     done("irq delegation bookkeeping");
 }
 
+fn test_call_and_one_shot_reply() {
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "call endpoint");
+    let mut request = [7u64, 0x1122_3344_5566_7788, 0x0f0f_f0f0_aaaa_5555, 0];
+    let mut answer = [0u64; 4];
+
+    let normal = load_task(REPLIER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, normal.1, 0, ep, RIGHT_RECV),
+        0,
+        "grant replier receive",
+    );
+    start_task(normal.1, "start replier");
+    let rc = syscall(
+        SYS_CALL,
+        ep,
+        request.as_mut_ptr() as usize,
+        answer.as_mut_ptr() as usize,
+        0,
+    );
+    expect_eq(rc, 0, "synchronous call returns after reply");
+    if answer[0] != 8 || answer[1] != 0x5245_504c_594f_4b31
+        || answer[2] != (request[2] ^ 0x55aa_55aa_1234_5678)
+    {
+        fail("call reply payload mismatch");
+    }
+    if wait_status(normal.1) != 0 {
+        fail("replier rejected forged or replayed reply");
+    }
+    cleanup_task(normal.1, normal.0);
+
+    // Server receives then dies holding the only Reply capability. The
+    // blocked caller must be released with ERR_NOENT, not remain blocked.
+    let abandon = load_task(REPLIER_IMG, 1);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, abandon.1, 0, ep, RIGHT_RECV),
+        0,
+        "grant abandoning replier",
+    );
+    start_task(abandon.1, "start abandoning replier");
+    let rc = syscall(
+        SYS_CALL,
+        ep,
+        request.as_mut_ptr() as usize,
+        answer.as_mut_ptr() as usize,
+        0,
+    );
+    expect_eq(rc, ERR_NOENT, "server death wakes caller with ERR_NOENT");
+    if wait_status(abandon.1) != 0 {
+        fail("abandoning replier status");
+    }
+    cleanup_task(abandon.1, abandon.0);
+
+    // Cancellation while blocked in CALL: kill the caller after its request
+    // is queued, then let the server receive. Reply must consume its
+    // capability with ERR_NOENT and never touch the dead caller.
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "cancel gate");
+    let client = load_task(CALLER_IMG, 0x1234);
+    let server = load_task(REPLIER_IMG, 2);
+    expect_eq(syscall(SYS_CAP_GRANT, client.1, 0, ep, RIGHT_SEND), 0, "grant caller send");
+    expect_eq(syscall(SYS_CAP_GRANT, server.1, 0, ep, RIGHT_RECV), 0, "grant cancel server recv");
+    expect_eq(syscall(SYS_CAP_GRANT, server.1, 1, gate, RIGHT_WAIT), 1, "grant cancel gate returns installed slot");
+    start_task(client.1, "start blocking caller");
+    start_task(server.1, "start cancel server");
+    yield_times(100);
+    expect_eq(syscall(SYS_TASK_KILL, client.1, 0, 0, 0), 0, "kill blocked caller");
+    if wait_status(client.1) != (2u64 << STATUS_KIND_SHIFT) {
+        fail("killed caller status is not KILLED");
+    }
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, gate, 1, 0, 0), 0, "release cancel server");
+    if wait_status(server.1) != 0 {
+        fail("server reply after caller death did not consume with ERR_NOENT");
+    }
+    cleanup_task(client.1, client.0);
+    cleanup_task(server.1, server.0);
+    delete_cap(gate, "delete cancel gate");
+    delete_cap(ep, "delete call endpoint");
+    done("call, one-shot reply, forged/replayed reply, server death and caller cancel");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -804,6 +885,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_cap_slot_exhaustion_rolls_back();
     test_irq_bookkeeping();
     test_notification_masks_and_multi_waiter();
+    test_call_and_one_shot_reply();
     test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");
