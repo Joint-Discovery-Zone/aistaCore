@@ -1100,6 +1100,25 @@ fn test_invalid_syscall_matrix() {
         "frame write must reject wrapped user pointer range",
     );
     delete_cap(f, "delete frame after bad-copy test");
+    // CAP_GRANT must validate the whole requested mask before touching the
+    // destination slot. The legal retry proves the rejected request consumed
+    // nothing (slot 0 is still free and the child remains startable).
+    let c = load_task(CHILD_IMG, 42);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, c.1, 0, AUTH, oversized),
+        ERR_INVAL,
+        "grant must reject rights above bit 31",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, c.1, 0, AUTH, RIGHT_ALLOC_TASK),
+        0,
+        "grant legal subset after rejected oversized request",
+    );
+    start_task(c.1, "start child after grant validation");
+    if wait_status(c.1) != status_exit(42) {
+        fail("child status after grant validation");
+    }
+    cleanup_task(c.1, c.0);
     done("5000 invalid syscall argument combinations plus valid-handle bad copies rejected");
 }
 

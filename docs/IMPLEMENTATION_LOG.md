@@ -233,3 +233,11 @@
 - 扩展 `test_invalid_syscall_matrix`：对有效 AUTH 能力派生带高位掩码必须 `ERR_INVAL`；对有效帧能力向 `usize::MAX` 写 8 字节必须 `ERR_FAULT` 且不改变资源；清理后继续全契约。`kernel/test-qemu.sh` 对应期望更新。
 - `bash scripts/regression.sh smoke`：-smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 exited=618 faulted=4 killed=4 bad=3。证据 `docs/evidence/g1/qemu-smoke-rights-truncation.log`。
 - 本轮只覆盖 derive 的有效句柄高位用例及帧写入坏指针；grant 的修复由相同检查直接保护，尚未单列跨任务测试，整体 G1 仍未全部完成。
+
+## 2026-12-19 — G1 补齐 CAP_GRANT 高位权限与失败不占槽的跨任务测试
+
+- 在 `test_invalid_syscall_matrix` 中用合法 AUTH 源和新建但未启动的子任务测试 `SYS_CAP_GRANT`：`requested=(1<<32)|RIGHT_ALLOC_TASK` 必须 `ERR_INVAL`，不得写入目标 slot 0 或转移能力。
+- 随后以合法 `RIGHT_ALLOC_TASK` 重试到同一 slot 0 必须成功返回 0，证明失败请求既未占槽也未破坏目标；启动子任务并等待其按约定以 42 退出，最后清理。该子任务按规定非零退出使完成计数增加 `exited+1 bad+1`。
+- 相应更新 `kernel/test-qemu.sh` 两处串口期望与 README 当前计数为 `exited=619 faulted=4 killed=4 bad=4`；历史日志保留当时数值。
+- `bash scripts/regression.sh smoke`：QEMU -smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`。证据 `docs/evidence/g1/qemu-smoke-grant-rights-truncation.log`。
+- 至此 derive 与 grant 的高位截断修复均有有效源句柄负例；整体 G1 仍缺其他审计/注入与完整压力，G3 后续及 G4–G7 仍未完成。
