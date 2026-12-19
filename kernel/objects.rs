@@ -2524,6 +2524,27 @@ unsafe fn sys_task_priority(cur: usize, handle: usize, priority: usize) -> isize
     0
 }
 
+unsafe fn sys_accounting(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    if (a0 | a1 | a2 | a3 | a4) != 0 { return ERR_INVAL; }
+    let mut tasks = 0usize;
+    for t in TASKS.iter() { if !matches!(t.state, TaskState::Unused) { tasks += 1; } }
+    let endpoints = ENDPOINTS.iter().filter(|e| e.used).count();
+    let notifications = NOTIFICATIONS.iter().filter(|n| n.used).count();
+    let spaces = ADDRESS_SPACES.iter().filter(|a| a.used).count();
+    let mut frames = 0usize;
+    let mut arena = 0usize;
+    for i in 0..ARENA_PAGES {
+        if PAGE_USED[i] {
+            arena += 1;
+            if PAGE_IS_FRAME[i] { frames += 1; }
+        }
+    }
+    // Each count fits in one byte (MAX_TASKS 16, MAX_ENDPOINTS/NOTIFICATIONS 32,
+    // MAX_AS 24, ARENA_PAGES 512). Packing cannot overlap or overflow.
+    ((tasks as u64) | ((endpoints as u64) << 8) | ((notifications as u64) << 16)
+        | ((spaces as u64) << 24) | ((frames as u64) << 32) | ((arena as u64) << 40)) as isize
+}
+
 /// Dispatch a syscall. Called with KERNEL_LOCK held; `cur` is Running on `hart`.
 pub unsafe fn sys_dispatch(
     cur: usize,
@@ -2584,6 +2605,7 @@ pub unsafe fn sys_dispatch(
         SYS_CAP_RESOLVE => sys_cap_resolve(cur, a0),
         SYS_SCHED_POLICY => sys_sched_policy(cur, a0, a1),
         SYS_TASK_PRIORITY => sys_task_priority(cur, a0, a1),
+        SYS_ACCOUNTING => sys_accounting(a0, a1, a2, a3, a4),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
             INJECT_USER_COPY.store(1, core::sync::atomic::Ordering::SeqCst);

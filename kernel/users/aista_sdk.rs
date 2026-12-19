@@ -238,6 +238,13 @@ impl Receiver {
     }
 }
 
+/// Snapshot fixed-pool occupancy without taking a capability.
+/// Packed bytes: tasks, endpoints, notifications, address spaces, frames, arena pages.
+pub fn accounting_snapshot() -> Result<u64> {
+    let rc = raw(SYS_ACCOUNTING, 0, 0, 0, 0);
+    if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(rc as u64) }
+}
+
 /// Read the kernel-exposed monotonic virtual timebase. This is a read-only
 /// syscall so unprivileged programs need no direct access to the time CSR.
 pub fn time_ticks() -> u64 {

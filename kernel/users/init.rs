@@ -375,6 +375,24 @@ fn test_capability_revoke_tree() {
     done("capability revoke tree");
 }
 
+fn test_accounting_observation() {
+    log("init: accounting observation begin\n");
+    let rc = syscall(SYS_ACCOUNTING, 0, 0, 0, 0);
+    assert!(rc > 0);
+    let packed = rc as usize;
+    let tasks = packed & 0xff;
+    let endpoints = (packed >> 8) & 0xff;
+    let notifications = (packed >> 16) & 0xff;
+    let spaces = (packed >> 24) & 0xff;
+    let frames = (packed >> 32) & 0xff;
+    let arena = (packed >> 40) & 0xff;
+    assert!(tasks >= 1 && tasks <= 16);
+    assert!(endpoints <= 32 && notifications <= 32 && spaces >= 1 && spaces <= 24);
+    assert!(frames <= arena && arena >= 1 && arena <= 512);
+    assert_eq!(syscall5(SYS_ACCOUNTING, 0, 0, 0, 0, 1), ERR_INVAL);
+    assert_eq!(syscall(SYS_ACCOUNTING, 0, 0, 0, 0), rc);
+}
+
 fn test_preemption_pair() {
     log("init: preemption pair begin\n");
     let a = spawn(SPINNER_IMG, 200_000_000);
@@ -1785,6 +1803,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
 
     test_rights_and_echo();
     test_capability_revoke_tree();
+    test_accounting_observation();
     test_preemption_pair();
     test_scheduler_policy();
     test_fault_probes();

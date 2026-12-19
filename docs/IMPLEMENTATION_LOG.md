@@ -449,3 +449,8 @@
 ### 扩展 Round 43：错误码数值入机器漂移检查
 
 - `docs/MICROKERNEL.md` §4.1 增 9 个负错误返回值表并声明它不描述各调用的错误集合/优先级；`scripts/check-abi.py` 解析 `kernel/abi.rs` 的 `ERR_*: isize` 与文档表，要求两边符号与数值完全相等。实跑 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=9`。R-28/审计/README 更新覆盖边界：参数错误组合与失败状态仍非自动核对项。
+
+### 扩展 Round 53：固定池只读占用快照
+
+- ABI 新增 `SYS_ACCOUNTING=45`：所有参数必须零，否则 INVAL；持全局锁读取 TASKS/ENDPOINTS/NOTIFICATIONS/ADDRESS_SPACES/ARENA/PAGE_IS_FRAME 占用，小端字节打包 tasks,endpoints,notifications,spaces,frames,arena,0,0。SDK 增 `accounting_snapshot()`。`kernel/users/init.rs::test_accounting_observation` 校验字段上界/实际下界、无效保留参数及重复读取相等；首次断言误要求至少一页当前用户帧，实际初始化早期 arena25 页但活跃用户帧0，修正为允许0并保留 frames<=arena。`-smp1/2/4` smoke通过，`ABI_CHECK_OK syscalls=44 numbers=1..45 dispatch=44 errors=9`。
+- 记录为 R-06 可观察性增量，不是统一分配器：对象表/内核栈/消息槽仍静态，未覆盖全部内存或提供配额。更新 ABI 文档/计数与 REQUIREMENTS/RELEASE_AUDIT。

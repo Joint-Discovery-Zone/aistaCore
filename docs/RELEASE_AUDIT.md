@@ -34,7 +34,8 @@
 | 性能 | 一键基准记录空只读 syscall、通知对、无竞争 yield、call/reply 分布/吞吐及 hart 位置。合入并实跑了只读 `SYS_HARTID`/`SYS_RDTIME` 旁路全局锁：前后各 3 次 QEMU 虚拟时基对照，详见 §3。其余共享状态路径仍经全局锁。 |
 
 | 调度策略新增验收 | `QEMU_SMP_LIST="1 2 4" bash scripts/regression.sh smoke` rc=0，三个配置均 all checks passed；`bash kernel/test-random.sh` rc=0；`bash scripts/regression.sh all` rc=0。普通测试计数为 635/5/9/4（新增三 guard 正常退出，负例计数不变） | [策略验收日志](evidence/sched/qemu-scheduler-policy.log)、[完整回归摘要](evidence/g7/regression-scheduler-policy.log.gz) |
-| ABI 漂移机器检查 | `python3 scripts/check-abi.py` 输出 `ABI_CHECK_OK syscalls=43 numbers=1..44 dispatch=43 errors=9`；`bash scripts/regression.sh smoke` 先过该检查，再通过 `-smp 1/2/4`。检查覆盖调用名/编号、分派存在性及错误符号/数值，不替代逐参数×逐错误契约。 | [ABI 检查记录](evidence/g7/abi-drift-check.log) |
+| ABI 漂移机器检查 | `python3 scripts/check-abi.py` 输出 `ABI_CHECK_OK syscalls=44 numbers=1..45 dispatch=44 errors=9`；`bash scripts/regression.sh smoke` 先过该检查，再通过 `-smp 1/2/4`。检查覆盖调用名/编号、分派存在性及错误符号/数值，不替代逐参数×逐错误契约。 | [ABI 检查记录](evidence/g7/abi-drift-check.log) |
+| 资源占用观测 | `SYS_ACCOUNTING=45` 只读返回 tasks/endpoints/notifications/address_spaces/frames/arena_pages 六个占用字节；非零保留参数 INVAL；QEMU smoke `-smp1/2/4` 校验范围、无效参数与重复读取一致。它不提供配额、不使静态对象表可回收，也不覆盖全部内核内存。 | [实现](../../kernel/objects.rs) |
 | 对象状态表 | `docs/MICROKERNEL.md` §3.1 增 Task、Capability、Endpoint/Reply、Notification、AS、Frame/MMIO 状态/所有权、转移入口、线性化及回收失效表。它是代码审计摘要；全局锁内提交的论证与测试不构成形式化线性化证明。 | [生命周期摘要](MICROKERNEL.md) |
 ## 3. 当前验证证据（QEMU 8.2.2 + rustc 1.85.1）
 

@@ -17,7 +17,7 @@
 | R-03 | 架构相关/无关分离 | 部分 | Sv39/页表在 `memory.rs`，SBI/陷阱/调度入口在 `main.rs`，对象层集中 `objects.rs`。 | 未用 trait/模块形成可移植 arch HAL；hart id、PLIC、SBI 细节仍与通用对象逻辑耦合。 |
 | R-04 | Rust 安全边界与 unsafe 最小化 | 部分 | no_std；unsafe 集中在硬件/静态池/页表操作，用户复制逐页校验。 | 没有完整 unsafe 安全不变量审计/证明；固定 `static mut` 仍多，未跑 Miri/形式化；不能称内存安全已证明。 |
 | R-05 | 每任务地址空间隔离 | 已实现/待强化 | Sv39 独立根；fault 探针 cause=13/15；G1/G3 多个定向 U-mode 负例与四核 stress 通过。 | 共享/迁移并发覆盖仍有限；无长期 fuzz 或硬件隔离测试。 |
-| R-06 | 所有内存显式记账 | 部分 | 页帧/TLB/PTE 引用计数与回收测试；G3 捐赠帧、别名拒绝、耗尽回滚与压力。 | 对象表、内核栈、消息槽仍固定 BSS，未统一会计/可耗尽回滚；`ARENA_PAGES=512` 过渡。 |
+| R-06 | 所有内存显式记账 | 部分 | 页帧/TLB/PTE 引用计数与回收测试；G3 捐赠帧、别名拒绝、耗尽回滚与压力。 | 新增只读 `SYS_ACCOUNTING=45`（SDK `accounting_snapshot`）报告六个固定池占用字节，但未覆盖内核栈/消息槽；对象表与内核栈仍是静态 BSS、未统一可耗尽回滚，`ARENA_PAGES=512` 为过渡。 |
 | R-07 | 分配器/内存来源可替换 | 部分 | G3 sole-owner frame donation -> reusable bank；用户可供给帧并在释放 PTE 引用后取回。 | 只覆盖用户页帧；内核对象/内核栈/消息缓冲无用户供给策略接口；不是完整内存对象服务。 |
 | R-08 | 映射变化全局 TLB 一致性 | 部分 | 代际同步 shootdown，等锁路径服务刷新；定向 PROTECT/UNMAP/shared-alias fault/AS 生命周期与四核 stress；`test-migrate.sh` 观测四个主动 yield 探针覆盖全部四个物理 hart 且至少两个任务跨 hart，ADR 0003。 | 迁移仅自然调度下协作式观测，缺强制迁移、迁移与危险回收并发定向窗口及更广负载；shootdown 成本高，未做性能/硬件验证。 |
 | R-09 | 受控共享与零拷贝 | 已实现/待强化 | Frame/AS 能力派生、双 AS 共享同帧、只读降权、用户映射原地校验；`blob_service`/`blob_client` 高层零拷贝示例实跑。 | 共享是显式同帧映射，不是通用大消息传输对象；无 scatter/gather、可增长共享缓冲或跨核一致性 fuzz。 |
@@ -38,8 +38,8 @@
 | R-24 | 性能指标可比较 | 已实现/待强化 | `scripts/bench-ipc.sh` 经 SYS_RDTIME 测空 syscall/通知/yield/RPC 分布吞吐，1/2/4 hart 各3次，报告 `docs/evidence/perf/ipc-baseline.md`。 | 仅 QEMU 相对时基，缺清晰 CPU 工作量归一化、真实板 E3、完整内存/调度指标。 |
 | R-25 | 性能优化前有依据、不改语义 | **已实现（QEMU，专项）** | 改动前先测同版 IPC 基线；只读核号/时基旁路全局锁（`trap_handler` 纯观察快路径），前后各 3 次：4 hart 空只读调用中位 1395→402 ns/op，1 hart 774→412，2 hart 823→360；完整回归/随机通过，详见 `docs/evidence/perf/ipc-fastpath.md`。 | 仅覆盖无共享状态的只读调用；IPC/通知/RPC/映射仍经全局锁，未证明其多核线性扩展；不以固定周期目标或硬实机性能签收。 |
 | R-26 | 证据等级真实 | 已实现/待强化 | 日志/追踪区分 E1/E2/E3；E3 明确缺失；每增量记录失败、限制与命令。 | 持续执行；未有目标硬件证据与独立复现者报告。 |
-| R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..44 号调用与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |
-| R-28 | 契约单一事实来源 | 部分（调用表机器检查） | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。`scripts/check-abi.py` 在每个 `scripts/regression.sh` 模式前核对常量/文档 §4 的 43 个名称与编号（1..44，无重复）、§4.1 的 9 个错误符号/数值及 `objects.rs`/`main.rs` 的 43 个分派符号，证据 `docs/evidence/g7/abi-drift-check.log`。 | 机器检查仅覆盖调用名/编号/分派存在性；错误符号/数值已由同一脚本核对，结构偏移、各调用错误集合/优先级与参数语义仍手工审计，尚非生成的类型化 ABI。 |
+| R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..45 号调用（45 为只读池占用快照 ACCOUNTING）与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |
+| R-28 | 契约单一事实来源 | 部分（调用表机器检查） | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。`scripts/check-abi.py` 在每个 `scripts/regression.sh` 模式前核对常量/文档 §4 的 44 个名称与编号（1..45，无重复）、§4.1 的 9 个错误符号/数值及 `objects.rs`/`main.rs` 的 44 个分派符号，证据 `docs/evidence/g7/abi-drift-check.log`。 | 机器检查仅覆盖调用名/编号/分派存在性；错误符号/数值已由同一脚本核对，结构偏移、各调用错误集合/优先级与参数语义仍手工审计，尚非生成的类型化 ABI。 |
 | R-29 | 模型有价值但不替代实机 | 部分 | 历史宿主 6 测试明确不计内核证据；核心结论来自 QEMU U-mode 实跑；存在确定性通知门与注入钩子。 | 无属性模型/fuzz 最小复现工坊与长期随机并发结果；宿主旧模型未纳入当前回归核心。 |
 
 ## 门禁状态（2026-12-19，`7b5b8cc` main）
@@ -53,7 +53,7 @@
 | G4 用户态驱动/中断 | QEMU 最小纵向完成 | MMIO、UART 真实轮询/中断/RX/死亡解绑重启，1/2/4 hart；单设备，无 DMA/通用驱动框架/E3。 |
 | G5 服务栈/SDK | QEMU 最小栈完成 | no_std SDK、KV+独立审计+普通客户端、在途死亡恢复、共享帧服务、驱动服务；缺通用监督/冻结 ABI/更广服务。 |
 | G6 性能工程/扩展性 | **经证据支持专项优化，部分完成** | `7b5b8cc` 只读调用旁路全局锁，三 hart 配置前后对照见 `docs/evidence/perf/ipc-fastpath.md`；通知/RPC/映射仍串行，无全面 SMP 扩展性/E3。 |
-| G7 发布收口 | 审计已更新，未签收 | `docs/RELEASE_AUDIT.md` 按 `7b5b8cc` 记录功能、证据、明确缺口；ABI 表已对齐 1..44 号但逐错误契约仍保留；调度最小可切换策略已实现；缺通用资源、共享 IPC 优化、逐错误/参数 ABI 矩阵与完整最终签收（调用表漂移已机器检查）。 |
+| G7 发布收口 | 审计已更新，未签收 | `docs/RELEASE_AUDIT.md` 按 `7b5b8cc` 记录功能、证据、明确缺口；ABI 表已对齐 1..45 号但逐错误契约仍保留；调度最小可切换策略已实现；缺通用资源、共享 IPC 优化、逐错误/参数 ABI 矩阵与完整最终签收（调用表漂移已机器检查）。 |
 
 ## 复现入口
 

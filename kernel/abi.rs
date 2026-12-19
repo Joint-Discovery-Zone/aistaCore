@@ -112,6 +112,10 @@ pub const SYS_CAP_SEND_TAGGED: usize = 42;
 pub const SYS_SCHED_POLICY: usize = 43;
 /// Assign a fixed scheduling priority 0..=7 to a live TCB using RIGHT_TCTL.
 pub const SYS_TASK_PRIORITY: usize = 44;
+/// Read-only snapshot of fixed-pool occupancy; all arguments must be zero.
+/// Packed little-endian bytes: tasks, endpoints, notifications, address spaces,
+/// frames in use, arena pages in use, then zero padding.
+pub const SYS_ACCOUNTING: usize = 45;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

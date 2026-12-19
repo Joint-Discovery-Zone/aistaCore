@@ -89,8 +89,9 @@
 | 42 | CAP_SEND_TAGGED | ep,msg,handles,count | ep 用标签；handles 指向 count 个本机当前标签（小端 u64），全部校验并原子移动后随 32B 消息发送，失败不改能力/队列 |
 | 43 | SCHED_POLICY | auth,mode | 需携带 `RIGHT_ALLOC_TASK` 的 authority；mode=0 轮转（默认）/1 固定优先级（每 hart 在就绪任务中取最高 priority，平手轮转），其他值 INVAL |
 | 44 | TASK_PRIORITY | tcb,priority | tcb 用当前标签且需 TCTL；priority 0..=7，范围外 INVAL，Dead/空槽 BADF；轮转策略忽略该值，固定优先级策略在下一次选中时生效 |
+| 45 | ACCOUNTING | — | 只读固定池快照；五个参数必须全零否则 INVAL；返回小端打包字节：tasks,endpoints,notifications,address_spaces,frames,arena_pages,0,0（不是可分配配额，也不证明全部内存来自同一分配器） |
 
-编号 6 及 45 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..44 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
+编号 6 及 46 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..45 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
 
 ### 4.1 负返回值约定（机器核对）
 
