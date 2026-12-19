@@ -388,3 +388,8 @@
 
 - 在 `28c0192` 上执行 `bash scripts/regression.sh all`，退出码 0；普通 smoke 覆盖 `-smp 1/2/4`，stress 8/8 轮均 `OK: -smp 4 online=4 harts_used=4`。同次 boot 基准：7 样本 676,679,679,694,670,678,708 ms；min670 median679 mean683 max708（含 init 的 QEMU 进程墙钟，不是硬件结论）。保存 `docs/evidence/g7/regression-28c0192.md`、原始 `.log.gz`，并更新 `docs/evidence/perf/boot-baseline.md`（由回归脚本自动写入）。
 - `docs/RELEASE_AUDIT.md` 基线从旧 `b506e8a` 更新到 `28c0192`；补充本次工作树回归证据、YIELD 修复证据引用、R-11 外部句柄缺口以及故障注入/随机测试的准确边界。结论仍为“机制纵向切片/发布候选，不是完整 v1.0”，不签收 G1/G3–G7。
+
+### Round 34：随机与合法槽复用套件重复稳定性
+
+- 在 `28c0192`（无内核改动）连续三次执行默认 `bash kernel/test-random.sh`（`QEMU_SMP_LIST="4 4"`），三次均 rc=0，输出 `OK: deterministic-random -smp 4` 与 `RANDOM_SUITE_OK harts=[4 4]`；每次均包含伪随机参数风暴和两任务各 1024 轮合法 cap 创建/删除复用。
+- [第三次日志](evidence/g1/random-repeat-28c0192-run3.log.gz)已保存。重复通过是有限有界测试的稳定性证据，不替代 R-11 代次句柄的契约修复，也不证明无所有竞态/ABA。未修改代码，不推送。
