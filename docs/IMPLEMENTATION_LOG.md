@@ -241,3 +241,11 @@
 - 相应更新 `kernel/test-qemu.sh` 两处串口期望与 README 当前计数为 `exited=619 faulted=4 killed=4 bad=4`；历史日志保留当时数值。
 - `bash scripts/regression.sh smoke`：QEMU -smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`。证据 `docs/evidence/g1/qemu-smoke-grant-rights-truncation.log`。
 - 至此 derive 与 grant 的高位截断修复均有有效源句柄负例；整体 G1 仍缺其他审计/注入与完整压力，G3 后续及 G4–G7 仍未完成。
+
+## 2026-12-19 — 当前 HEAD 全入口复跑（smoke + stress + bench）
+
+- 在 `4d01c9d` 上执行 `bash scripts/regression.sh all`，退出码 0。
+- smoke：QEMU `-smp 1/2/4` 全部通过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 `exited=619 faulted=4 killed=4 bad=4`。
+- stress：8/8 轮独立 `-smp 4` 通过，`AISTA_STRESS_OK runs=8 harts=4`。
+- bench：QEMU `-smp 1` 主机墙钟（含构建后至 SBI 关机、含当前扩展的用户测试）7 次样本 `615 596 615 610 631 619 615` ms，min=596 median=615 mean=614 max=631；脚本刷新了 `docs/evidence/perf/boot-baseline.md`。旧基线 473–539 ms 是较短测试集/旧提交的测量，不能直接当作纯内核性能回归；G6 仍需固定工作负载的隔离性能工程。
+- 全量输出保存在 `docs/evidence/g1/qemu-regression-all.log`。该证据仍只覆盖当前已实现的机制/回归，不代表缺失的 G3 完整内存对象、G4 真实 U-mode 驱动、G5 服务/SDK、G6 优化与 G7 最终验收已完成。
