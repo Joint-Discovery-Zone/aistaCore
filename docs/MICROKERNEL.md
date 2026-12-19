@@ -26,32 +26,32 @@
 
 ## 4. 系统调用 ABI
 
-`ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。
+`ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。**所有接收能力句柄的参数使用 64 位带标签句柄**（低 16 位槽、上部槽 stamp；由创建/派生/接收/授权返回，或由 `CAP_RESOLVE` 显式解析当前本地槽）。裸槽只在首次安装（`stamp==1`）兼容；删除、移动或槽复用后旧标签和旧裸槽均拒绝，错误为 `ERR_BADF`。`CAP_GRANT` 的 `dst_slot`、`RECV_REPLY`/`RECV_CAPS` 的目的槽是裸槽索引，返回值/接收安装后必须使用内核返回或解析出的当前标签。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。
 
 | 号 | 名称 | 参数 (a0…a4) | 语义/结果 |
 |---:|---|---|---|
 | 1 | LOG | ptr,len | 校验后向串口输出，len≤512 |
 | 2 | EXIT | code | 记录状态并终止任务 |
 | 3 | YIELD | — | 当前 Running→Ready 后重调度，恢复时返回 0（陷阱路径须写回 Ready 任务结果） |
-| 4 | ENDPOINT | auth | 新端点 SEND\|RECV cap |
-| 5 | DERIVE | old,rights | 同任务非空权限子集派生 |
+| 4 | ENDPOINT | auth | 消费 authority 新建端点，返回带标签 SEND\|RECV cap |
+| 5 | DERIVE | old,rights | 对当前有效句柄派生非空权限子集，返回新标签 |
 | 7 | SEND | ep,ptr | 发送 32B；可能阻塞或失败 |
 | 8 | RECV | ep,ptr | 接收 32B；空则阻塞 |
 | 9 | NB_RECV | ep,ptr | 非阻塞接收，空返 AGAIN |
 | 10 | HARTID | — | 当前物理 hart id（0..3） |
-| 11 | CAP_DELETE | handle | 删当前任务单枚 cap，root 拒绝 |
-| 12 | REVOKE | handle | 递归撤销活后代，保留根 |
-| 13 | CAP_GRANT | tcb,dst,src,rights | 授权到目标空闲槽，成功返槽号 |
+| 11 | CAP_DELETE | handle | 按标签删当前任务单枚 cap，root 拒绝/旧标签 BADF |
+| 12 | REVOKE | handle | 按标签递归撤销活后代，保留根 |
+| 13 | CAP_GRANT | tcb,dst_slot,src,rights | 源用标签，授权到目标裸空闲槽，成功返回目标新标签 |
 | 14 | AS_CREATE | auth | 新 AS cap（MAP\|UNMAP\|PROTECT） |
 | 15 | FRAME_ALLOC | auth | 分配清零帧，返回 R\|W\|X\|DONATE 等 frame cap |
-| 16 | FRAME_WRITE | frame,ptr,len,off | 校验用户源后写帧，长度/偏移不跨页 |
-| 17 | MAP | as,frame,va,prot | 映射一页并取映射引用 |
-| 18 | UNMAP | as,va | 解除一页，安全失效后减引用 |
-| 19 | PROTECT | as,va,prot | 只降权，全局失效完成后返 |
-| 20 | TASK_CREATE | auth,as,entry,sp,arg | 绑定 AS 创建 Created TCB；AS 可被后续共享 |
-| 21 | TASK_START | tcb | Created→Ready |
-| 22 | TASK_WAIT | tcb,out | 阻塞/轮询退出状态到 u64；环 BUSY |
-| 23 | TASK_KILL | tcb | 杀目标；Running 置 kill_pending 并 IPI |
+| 16 | FRAME_WRITE | frame,ptr,len,off | frame 用标签；校验用户源后写帧，不改映射，长度/偏移不跨页 |
+| 17 | MAP | as,frame,va,prot | 两能力用当前标签；映射一页并取映射引用，权限须为源能力子集 |
+| 18 | UNMAP | as,va | 解除一页，所有在线 hart 完成 TLB 失效后减引用，可返回错误 |
+| 19 | PROTECT | as,va,prot | 只降权，跨 hart 同步失效完成后返 |
+| 20 | TASK_CREATE | auth,as,entry,sp,arg | 两能力用标签；绑定 AS 创建 Created TCB 并返回 TCB 标签，AS 可供后续共享 |
+| 21 | TASK_START | tcb | tcb 用标签，Created→Ready |
+| 22 | TASK_WAIT | tcb,out | tcb 用标签，阻塞等退出并写 u64；环 BUSY |
+| 23 | TASK_KILL | tcb | tcb 用标签；杀目标，Running 置 kill_pending 并 IPI |
 | 24 | NOTIFY_CREATE | auth | 新通知 cap |
 | 25 | NOTIFY_SIGNAL | notif,bits | OR 入 word 并按等待者掩码交付 |
 | 26 | NOTIFY_WAIT | notif,out | 阻塞等非零 word，消费并返 u64 |
@@ -59,18 +59,20 @@
 | 28 | NOTIFY_ACK | notif | IRQ 通知 ack/complete 再使能；普通通知 INVAL |
 | 29 | NOTIFY_WAIT_MASK | notif,out,mask,flags | flags=0 阻塞/1 轮询，按 mask 消费 |
 | 30 | NOTIFY_POLL | notif,out,mask,unused | mask 轮询；非零 a3 应拒绝 |
-| 31 | CALL | ep,send_ptr,recv_ptr | 发 32B 阻塞调用；一次性 Reply 到达后用户结果写回 |
+| 31 | CALL | ep,send_ptr,recv_ptr | ep 用标签；发 32B 阻塞调用，一次性 Reply 到达后用户结果写回 |
 | 32 | RECV_REPLY | ep,out,slot | 收调用消息并在指定空槽安装 Reply；错误不吞调用 |
-| 33 | REPLY | reply,ptr | 校验用户请求，至多一次回复；旧/伪造/已取消返 BADF/NOENT 并消费 |
-| 34 | CAP_SEND | ep,msg,handles,count | 移动最多 2 枚权利随 32B 消息原子发送 |
-| 35 | RECV_CAPS | ep,msg,slots,slot_count | 收消息+能力到指定槽；容量/权限/任何失败整体回滚 |
-| 36 | FRAME_DONATE | frame | 将仅剩自身所有权引用的帧还给用户可复用 bank |
+| 33 | REPLY | reply,ptr | reply 用标签；校验用户请求，至多一次回复；旧/伪造/已取消失败且不重复回复 |
+| 34 | CAP_SEND | ep,msg,handles,count | ep 用标签；旧接口，handles 为 u16 裸槽且仅 stamp==1 可移动；原子随 32B 消息发送 |
+| 35 | RECV_CAPS | ep,msg,slots,slot_count | ep 用标签；slots 为裸目的槽，数量须等于消息携带数；成功返回安装数并重新生成当前标签；失败整体回滚 |
+| 36 | FRAME_DONATE | frame | frame 用标签；仅将无别名/活 PTE 的帧还给用户可复用 bank，失败不改归属 |
 | 37 | MMIO_CREATE | auth,base,pages | 受权限检查创建设备 MMIO cap |
-| 38 | MMIO_MAP | as,mmio,va,prot | 映射设备页，prot 受限，走 shootdown |
+| 38 | MMIO_MAP | as,mmio,va,prot | 两能力用标签；映射设备页，prot 受限，走同步 shootdown |
 | 39 | RDTIME | — | 只读虚拟单调 ticks（基准用，无副作用） |
-| 40 | TEST_FAULT | — | 仅 `aista_fault_suite` 测试内核存在；其余构建返 NOSYS |
+| 40 | TEST_FAULT | — | 仅 `aista_fault_suite` 测试内核存在；全零参数 arm 一次用户复制故障，其余构建返 NOSYS |
+| 41 | CAP_RESOLVE | slot | 裸槽只在此显式解析入口接受；有效当前槽返回新带标签句柄，空槽 BADF |
+| 42 | CAP_SEND_TAGGED | ep,msg,handles,count | ep 用标签；handles 指向 count 个本机当前标签（小端 u64），全部校验并原子移动后随 32B 消息发送，失败不改能力/队列 |
 
-编号 6 未使用。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表是中期摘要，不是 G7 逐错误矩阵签收。
+编号 6 及 43 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..42 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
 
 ## 5. 调度、中断与当前验证边界
 

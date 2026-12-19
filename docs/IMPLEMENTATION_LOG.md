@@ -424,3 +424,8 @@
 - 以最新 `main` `7b5b8cc` 刷新 `docs/RELEASE_AUDIT.md` 和需求门禁表：撤销过时的“未推送、R-10/R-11 无代次、无性能收益优化”表述；记录 64 位标签句柄、`SYS_CAP_SEND_TAGGED=42`、SDK 迁移和只读快路径的实际状态。
 - 当前证据：`bash scripts/regression.sh all` rc=0（smoke 1/2/4、stress 8/8、boot 7 样本）；`QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh` rc=0，原始输出保存于 `docs/evidence/g7/random-7b5b8cc.out`，回归日志保存于 `docs/evidence/g7/regression-7b5b8cc.log.gz`。此前独立干净克隆的专项/回归证据保持历史基线标注，不伪装成本次结果。
 - 结论不升级为完整 v1.0：G3 仍是用户页帧供给而非全部内核对象可替换分配；G6 只读调用优化不证明共享 IPC 可扩展；R-16 调度策略接口未实现，G1 强制迁移/全路径故障注入与 ABI 状态机/漂移契约仍未收口。真实硬件 E3 归 2.0，不阻塞本范围但也不得声称已验证。
+
+### Round 40：ABI 调用表与实现的最终一致性核对
+
+- 逐项对照 `kernel/abi.rs` 与 `kernel/objects.rs::sys_dispatch`，补齐 `docs/MICROKERNEL.md` §4 缺失的 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`；修正旧表把能力返回称为裸槽号的过时描述，明确 64 位标签句柄、`CAP_GRANT`/`RECV_REPLY`/`RECV_CAPS` 的目的裸槽与返回当前标签、legacy `CAP_SEND` 仅首次安装、`TEST_FAULT` 参数，以及 `UNMAP` 同步危险回收/可失败和 `FRAME_DONATE` 条件。
+- 本次为文档/契约核对，不改变内核代码；未将其写成新的 QEMU 运行或完整错误矩阵。R-27 仍为部分（逐错误×逐调用状态矩阵、ABI 漂移机器检查缺失）。
