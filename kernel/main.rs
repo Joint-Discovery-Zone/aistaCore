@@ -23,7 +23,7 @@ use aista_abi::*;
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use memory::*;
 use objects::*;
 
@@ -57,16 +57,91 @@ impl SpinLock {
         }
     }
     #[inline]
+    fn try_acquire(&self) -> bool {
+        self.locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+    #[inline]
     fn release(&self) {
         self.locked.store(false, Ordering::Release);
     }
 }
 
 static KERNEL_LOCK: SpinLock = SpinLock::new();
+/// Coarse SMP TLB shootdown. The kernel lock holder publishes a new
+/// generation; every other online hart must fault into or poll the kernel,
+/// execute a local sfence.vma, and acknowledge that generation before the
+/// requester may recycle a page or continue a permission downgrade.
+static TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TLB_ACK: [AtomicU64; MAX_HARTS] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 static BOOT_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BOOT_RELEASE: AtomicBool = AtomicBool::new(false);
 static ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ONLINE_MASK: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn service_tlb_pending(hart: usize) {
+    if hart >= MAX_HARTS {
+        return;
+    }
+    let gen = TLB_GENERATION.load(Ordering::Acquire);
+    if TLB_ACK[hart].load(Ordering::Relaxed) != gen {
+        flush_local_tlb();
+        TLB_ACK[hart].store(gen, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn current_hart() -> usize {
+    let hart: usize;
+    unsafe { asm!("mv {}, tp", out(reg) hart, options(nostack, nomem)) };
+    hart
+}
+
+/// Acquire the kernel lock while remaining responsive to shootdown requests.
+/// S-mode interrupts are disabled in the trap handler, so an idle or waiting
+/// hart cannot rely on a software interrupt alone.
+fn lock_kernel(hart: usize) {
+    loop {
+        service_tlb_pending(hart);
+        if KERNEL_LOCK.try_acquire() {
+            return;
+        }
+        while KERNEL_LOCK.locked.load(Ordering::Relaxed) {
+            service_tlb_pending(hart);
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Perform a synchronous global TLB invalidation request. Must be called with
+/// KERNEL_LOCK held. Every online hart acknowledges only after its local
+/// sfence.vma, so returning gives the caller a completion barrier.
+pub(crate) fn tlb_shootdown_locked(hart: usize) {
+    flush_local_tlb();
+    let generation = TLB_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    TLB_ACK[hart].store(generation, Ordering::Release);
+    let online = ONLINE_MASK.load(Ordering::Acquire);
+    for remote in 0..MAX_HARTS {
+        if remote != hart && (online & (1usize << remote)) != 0 {
+            send_ipi(remote);
+        }
+    }
+    for remote in 0..MAX_HARTS {
+        if remote == hart || (online & (1usize << remote)) == 0 {
+            continue;
+        }
+        while TLB_ACK[remote].load(Ordering::Acquire) < generation {
+            core::hint::spin_loop();
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(C, align(16384))]
@@ -481,7 +556,7 @@ unsafe fn load_bootstrap_locked(image: &[u8], arg: usize) -> usize {
 
 unsafe fn start_hart(hart: usize) -> ! {
     let mut on_idle_root = false;
-    KERNEL_LOCK.acquire();
+    lock_kernel(hart);
     loop {
         if let Some(next) = pick_ready_locked(hart) {
             if let Some(root) = task_root(next) {
@@ -502,14 +577,14 @@ unsafe fn start_hart(hart: usize) -> ! {
         }
         KERNEL_LOCK.release();
         core::hint::spin_loop();
-        KERNEL_LOCK.acquire();
+        lock_kernel(hart);
     }
 }
 
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame {
     unsafe {
-        KERNEL_LOCK.acquire();
+        lock_kernel(hart);
         let incoming = *frame;
         if incoming.sstatus & (1 << 8) != 0 {
             log(b"aista: KERNEL PANIC S-mode exception cause=");
@@ -631,7 +706,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
             }
             KERNEL_LOCK.release();
             core::hint::spin_loop();
-            KERNEL_LOCK.acquire();
+            lock_kernel(hart);
         }
     }
 }

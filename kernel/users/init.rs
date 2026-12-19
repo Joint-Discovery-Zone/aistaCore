@@ -638,6 +638,91 @@ fn test_irq_bookkeeping() {
     done("irq delegation bookkeeping");
 }
 
+fn test_invalid_syscall_matrix() {
+    // Every handle here is far outside the small fixed capability table, so
+    // the kernel must reject before dereferencing any attacker-controlled
+    // pointer or length. The LCG is deliberately fixed for reproducibility;
+    // this is a contract test, not a substitute for a kernel fuzzer.
+    const CALLS: [usize; 15] = [
+        SYS_DERIVE,
+        SYS_FRAME_ALLOC,
+        SYS_FRAME_WRITE,
+        SYS_MAP,
+        SYS_UNMAP,
+        SYS_PROTECT,
+        SYS_TASK_CREATE,
+        SYS_TASK_START,
+        SYS_TASK_WAIT,
+        SYS_NOTIFY_CREATE,
+        SYS_NOTIFY_SIGNAL,
+        SYS_NOTIFY_WAIT,
+        SYS_IRQ_CREATE,
+        SYS_NOTIFY_ACK,
+        0x7fff_ffff,
+    ];
+    const POINTERS: [usize; 7] = [
+        0,
+        1,
+        PAGE - 1,
+        KERNEL_PROBE_ADDR,
+        CODE_BASE,
+        usize::MAX,
+        usize::MAX - PAGE + 2,
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..5000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let call = CALLS[(state as usize) % CALLS.len()];
+        let handle = 0x1_0000usize + ((state >> 8) as usize & 0xffff);
+        let ptr = POINTERS[((state >> 24) as usize) % POINTERS.len()];
+        let len = ((state >> 32) as usize) ^ (state as usize);
+        let flags = (state >> 16) as usize;
+        let rc = syscall(call, handle, ptr, len, flags);
+        if rc >= 0 {
+            fail("invalid-handle syscall unexpectedly succeeded");
+        }
+        if call == 0x7fff_ffff && rc != ERR_NOSYS {
+            fail("unknown syscall must return ERR_NOSYS");
+        }
+    }
+    done("5000 invalid syscall argument combinations rejected");
+}
+
+fn test_cap_slot_exhaustion_rolls_back() {
+    // Fill init's capability table with frame capabilities. The allocation
+    // that cannot obtain a capability slot must return the freshly allocated
+    // frame to the page allocator. After deleting the frames, every slot and
+    // page must be reusable.
+    let mut held = [0usize; 64];
+    let mut count = 0usize;
+    loop {
+        let rc = syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0);
+        if rc < 0 {
+            expect_eq(rc, ERR_NOMEM, "frame allocation exhaustion");
+            break;
+        }
+        if count == held.len() {
+            fail("frame capability table did not exhaust");
+        }
+        held[count] = rc as usize;
+        count += 1;
+    }
+    if count < 32 {
+        fail("unexpectedly few frame capabilities available");
+    }
+    for i in 0..count {
+        delete_cap(held[i], "delete exhausted frame cap");
+    }
+    let probe = syscall(SYS_FRAME_ALLOC, AUTH, 0, 0, 0);
+    if probe < 0 {
+        fail("frame allocation did not recover after rollback");
+    }
+    delete_cap(probe as usize, "delete recovery probe");
+    done("capability-slot exhaustion rollback and reuse");
+}
+
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn service_main(_arg: usize) -> ! {
@@ -654,7 +739,9 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_task_lifecycle();
     test_notifications_and_cross_task_revoke();
     test_memory_and_reclaim();
+    test_cap_slot_exhaustion_rolls_back();
     test_irq_bookkeeping();
+    test_invalid_syscall_matrix();
 
     log("init: all checks passed\n");
     exit(0)

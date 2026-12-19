@@ -29,8 +29,31 @@
 - 版本记录 `docs/evidence/g0/versions.txt`：rustc 1.85.1 (4eb161250 2025-03-15), LLVM 19.1.7, host x86_64-unknown-linux-gnu；LLD 18.1.3；GNU objcopy 2.42；QEMU 8.2.2；OpenSBI v1.3。
 - 启动墙钟基线 `scripts/bench-boot.sh`（QEMU `virt -smp 1`，7 次，从 QEMU 启动到 SBI 关机，含 init 验收工作）：samples 483,494,481,492,473,490,539 ms；min 473 / median 490 / mean 493 / max 539 ms。落盘 `docs/evidence/perf/boot-baseline.md`。仅 QEMU 相对趋势。
 - 历史宿主模型：`cargo test --offline --features std --lib` 6 passed，日志 `docs/evidence/g0/legacy-host-test.log`；明确为 E1 历史语义实验，不计入裸机内核能力。
-- 统一入口 `scripts/regression.sh {smoke|stress|bench|all}`；G1 起 `stress` 将由 `kernel/test-stress.sh` 提供真实 SMP/随机/耗尽压力，当前为基线重复回归过渡。
+- 统一入口 `scripts/regression.sh {smoke|stress|bench|all}`；G1 已提供 `kernel/test-stress.sh`。
 
 ### G1 续作入口
 - 代码阅读顺序：`kernel/memory.rs`（AS 根页表、映射/解除保护、帧回收、AS 回收）→ `kernel/objects.rs`（`STATE` 锁、能力/对象状态、END/PORT/NOTIFY、系统调用分发）→ `kernel/main.rs`（每 hart trap、IPI、调度、TLB 刷新路径）。
 - 首要缺口：跨 hart TLB shootdown；需要可阻塞全 hart 的请求/确认协议与内存序，确保危险回收/覆写前完成刷新。
+
+
+## 2026-12-19 — G1 增量（未关闭门）
+
+### 已完成
+- `kernel/main.rs`：加入代际式同步 TLB shootdown（`TLB_GENERATION`、每 hart `TLB_ACK`、IPI 与确认屏障）；等待 `KERNEL_LOCK` 时服务刷新请求，避免 S-mode 等待 hart 死锁。详见 ADR 0003。
+- `kernel/objects.rs`：`sys_map/sys_unmap/sys_protect` 全部接入同步刷新；最终释放地址空间前刷新全部在线 hart；移除旧 `ERR_BUSY` 规避；`AddressSpace.owner` 改为多任务 `attached` 计数，支持共享根页表及最后引用销毁。
+- `kernel/users/init.rs`：加入 5000 组固定种子非法句柄/错误指针/溢出长度矩阵；加入能力表耗尽触发 `ERR_NOMEM` 后帧分配回滚及槽位/页复用验证。
+- `kernel/test-stress.sh` + `kernel/test-qemu.sh`：四 hart 重复压力及新增通过的契约行断言；统一 `scripts/regression.sh stress` 已走新脚本。
+
+### 实跑证据（E2，QEMU virt）
+- `bash scripts/regression.sh smoke`：`OK -smp 1/2/4`，`QEMU_SMOKE_OK harts=[1 2 4]`；日志 `docs/evidence/g1/qemu-smoke.log`。
+- `AISTA_STRESS_RUNS=8 bash scripts/regression.sh stress`：8 次 `-smp 4` 全部 `OK` 且 `AISTA_STRESS_OK runs=8 harts=4`；日志 `docs/evidence/g1/qemu-stress.log`。每次运行 4 hart 上现有映射/解除/降权/销毁路径会执行同步 shootdown，并跑 600 轮内存/任务生命周期回收、阻塞/运行任务杀死、通知与非法调用矩阵。
+
+### 仍未完成 / 风险
+- G1 尚无定向故障注入/确定性调度来强制“其他 hart 已缓存陈旧 TLB、随后复用页/降权/共享写”的窗口；当前通过 IPC 进程级别压力和整机回归佐证，不能宣称所有并发线性化已证明。
+- 尚无全 syscall 的逐项失败原子性审计与阻塞撤销竞态矩阵；无 G3 用户供给页/策略接口；G2–G7 未开始。
+- 共享 AS 支持只有机制与旧回归，尚无专门多任务共享/写时降权/迁移测试。
+
+### 下一步
+1. 为 shootdown 增加可观察的定向用户态 remap/权限降级负向测试与确定性调度钩子（G1 关闭条件）。
+2. 审计 IPC 路径并为 G2 设计一次性 Reply、能力传递与大消息共享描述。
+3. 延续持久追踪表，仅本地提交，不推送。

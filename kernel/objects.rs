@@ -172,14 +172,16 @@ pub struct AddressSpace {
     pub gen: u16,
     pub refs: u16,
     pub root: usize,
-    pub owner: u16,
+    /// Number of live TCBs executing in this address space. Multiple tasks
+    /// may share one tree; the last detach drops the final TCB reference.
+    pub attached: u16,
 }
 pub const EMPTY_AS: AddressSpace = AddressSpace {
     used: false,
     gen: 0,
     refs: 0,
     root: 0,
-    owner: NO_OBJ,
+    attached: 0,
 };
 
 pub static mut TASKS: [Task; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
@@ -377,7 +379,7 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
             }
             a.refs -= 1;
             if a.refs == 0 {
-                if a.owner != NO_OBJ {
+                if a.attached != 0 {
                     panic!("address space finalized while attached");
                 }
                 let root = a.root;
@@ -385,6 +387,10 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 a.gen = next_gen16(a.gen);
                 a.root = 0;
                 if root != 0 {
+                    // No capability or TCB references remain. Retire any
+                    // remote TLB entry derived from this tree before pages and
+                    // page-table nodes become reusable static-arena memory.
+                    crate::tlb_shootdown_locked(crate::current_hart());
                     destroy_address_space(root);
                 }
             }
@@ -808,7 +814,10 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
     if as_idx != NO_OBJ {
         (*task_ptr(idx)).as_idx = NO_OBJ;
         let a = &mut *as_ptr(as_idx as usize);
-        a.owner = NO_OBJ;
+        if a.attached == 0 {
+            panic!("task detach without attached address space");
+        }
+        a.attached -= 1;
         obj_ref_dec(KIND_AS, as_idx as usize);
     }
 
@@ -842,7 +851,7 @@ pub unsafe fn alloc_address_space_object(root: usize) -> Option<usize> {
     a.gen = next_gen16(a.gen);
     a.refs = 1;
     a.root = root;
-    a.owner = NO_OBJ;
+    a.attached = 0;
     Some(idx)
 }
 
@@ -850,10 +859,10 @@ pub unsafe fn alloc_address_space_object(root: usize) -> Option<usize> {
 pub unsafe fn install_bootstrap_task(as_idx: usize, entry: usize, sp: usize) -> Option<usize> {
     {
         let a = &mut *as_ptr(as_idx);
-        if a.owner != NO_OBJ {
+        if a.attached >= MAX_TASKS as u16 {
             return None;
         }
-        a.owner = 0;
+        a.attached += 1;
     }
     let t = &mut *task_ptr(0);
     let gen = next_gen16(t.gen);
@@ -1156,14 +1165,6 @@ unsafe fn sys_frame_write(
     0
 }
 
-unsafe fn as_busy_error(cur: usize, hart: usize, as_idx: usize) -> Option<isize> {
-    if crate::as_busy_other_hart(as_idx, hart, cur).is_some() {
-        Some(ERR_BUSY)
-    } else {
-        None
-    }
-}
-
 unsafe fn sys_map(
     cur: usize,
     hart: usize,
@@ -1185,17 +1186,12 @@ unsafe fn sys_map(
         return ERR_PERM;
     }
     let as_idx = as_cap.idx as usize;
-    if let Some(e) = as_busy_error(cur, hart, as_idx) {
-        return e;
-    }
     let root = (*as_ptr(as_idx)).root;
     let ppn = frame_cap.idx as usize;
     match map_user(root, va, page_addr(ppn), flags) {
         Ok(()) => {
             frame_ref_inc(ppn);
-            if (*as_ptr(as_idx)).owner == cur as u16 {
-                flush_local_tlb();
-            }
+            crate::tlb_shootdown_locked(hart);
             0
         }
         Err(e) => e,
@@ -1208,9 +1204,6 @@ unsafe fn sys_unmap(cur: usize, hart: usize, as_handle: usize, va: usize) -> isi
         Err(e) => return e,
     };
     let as_idx = as_cap.idx as usize;
-    if let Some(e) = as_busy_error(cur, hart, as_idx) {
-        return e;
-    }
     let root = (*as_ptr(as_idx)).root;
     let Some((pa, _old)) = unmap_user(root, va) else {
         return ERR_NOENT;
@@ -1219,9 +1212,9 @@ unsafe fn sys_unmap(cur: usize, hart: usize, as_handle: usize, va: usize) -> isi
     if ppn < ARENA_PAGES && PAGE_USED[ppn] && PAGE_IS_FRAME[ppn] {
         frame_ref_dec(ppn);
     }
-    if (*as_ptr(as_idx)).owner == cur as u16 {
-        flush_local_tlb();
-    }
+    // The frame reference is dropped above, but the arena page is not reused
+    // until every hart has invalidated its cached translation of this VA.
+    crate::tlb_shootdown_locked(hart);
     0
 }
 
@@ -1238,9 +1231,6 @@ unsafe fn sys_protect(
     };
     let Some(flags) = user_pte_flags(prot) else { return ERR_INVAL };
     let as_idx = as_cap.idx as usize;
-    if let Some(e) = as_busy_error(cur, hart, as_idx) {
-        return e;
-    }
     let root = (*as_ptr(as_idx)).root;
     let Some((_pa, leaf)) = user_leaf(root, va) else {
         return ERR_NOENT;
@@ -1252,9 +1242,7 @@ unsafe fn sys_protect(
     if !protect_user(root, va, flags) {
         return ERR_NOENT;
     }
-    if (*as_ptr(as_idx)).owner == cur as u16 {
-        flush_local_tlb();
-    }
+    crate::tlb_shootdown_locked(hart);
     0
 }
 
@@ -1276,8 +1264,8 @@ unsafe fn sys_task_create(
     let as_idx = as_cap.idx as usize;
     {
         let a = &*as_ptr(as_idx);
-        if a.owner != NO_OBJ {
-            return ERR_BUSY;
+        if a.attached >= MAX_TASKS as u16 {
+            return ERR_NOMEM;
         }
         if translate_user_exec(a.root, entry).is_none() {
             return ERR_INVAL;
@@ -1312,7 +1300,7 @@ unsafe fn sys_task_create(
     t.frame.sepc = entry;
     t.frame.regs[2] = sp;
     t.frame.regs[10] = arg;
-    (*as_ptr(as_idx)).owner = slot as u16;
+    (*as_ptr(as_idx)).attached += 1;
     obj_ref_inc(KIND_AS, as_idx);
     let handle = cap_alloc_locked(
         cur,
@@ -1328,7 +1316,7 @@ unsafe fn sys_task_create(
         t.state = TaskState::Unused;
         t.refs = 0;
         t.as_idx = NO_OBJ;
-        (*as_ptr(as_idx)).owner = NO_OBJ;
+        (*as_ptr(as_idx)).attached -= 1;
         obj_ref_dec(KIND_AS, as_idx);
         return ERR_NOMEM;
     }

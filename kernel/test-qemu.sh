@@ -55,6 +55,8 @@ for harts in $smp_list; do
     "init: cross-task revoke passed" \
     "init: memory, frames and task lifecycle reclaim passed" \
     "init: irq delegation bookkeeping passed" \
+    "init: 5000 invalid syscall argument combinations rejected passed" \
+    "init: capability-slot exhaustion rollback and reuse passed" \
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
