@@ -35,6 +35,7 @@ static TLB_TOUCHER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/tlb_
 static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/frame_sharer.bin"));
 static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
 static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
+static UART_IRQ_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_irq_driver.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1095,6 +1096,79 @@ fn test_mmio_capability_and_user_uart() {
     done("protected MMIO rights, collision rollback and real U-mode UART transmit");
 }
 
+fn test_interrupt_driven_user_uart() {
+    let mut irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "create UART irq 10");
+    let as_h = as_create();
+    let mmio = must(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0000, 1, 0),
+        "create interrupt-driver UART MMIO",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_MAP, as_h, mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map UART for interrupt-driven driver",
+    );
+    let tcb = load_into(as_h, UART_IRQ_DRIVER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, tcb, 0, irq, RIGHT_WAIT),
+        0,
+        "grant irq notification at driver slot 0",
+    );
+    start_task(tcb, "start interrupt-driven UART driver");
+    if wait_status(tcb) != 0 {
+        fail("interrupt-driven UART driver did not exit cleanly");
+    }
+    cleanup_task(tcb, as_h);
+    delete_cap(mmio, "delete interrupt-driver MMIO");
+    delete_cap(irq, "delete first UART irq binding");
+
+    // A driver killed while blocked waiting for its interrupt must release
+    // its wait and capability references. Only after those drops may init
+    // unbind the last notification reference and reuse the same PLIC source.
+    irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "rebind UART irq after cleanup");
+    let dead_as = as_create();
+    let dead_tcb = load_into(dead_as, UART_IRQ_DRIVER_IMG, 2);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, dead_tcb, 0, irq, RIGHT_WAIT),
+        0,
+        "grant irq notification to doomed driver",
+    );
+    start_task(dead_tcb, "start blocked doomed driver");
+    yield_times(3);
+    expect_eq(syscall(SYS_TASK_KILL, dead_tcb, 0, 0, 0), 0, "kill blocked UART driver");
+    if wait_status(dead_tcb) != status_killed() {
+        fail("doomed UART driver was not reported killed");
+    }
+    cleanup_task(dead_tcb, dead_as);
+    delete_cap(irq, "unbind UART irq after driver death");
+
+    irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "create restarted UART irq");
+    let restart_as = as_create();
+    let restart_mmio = must(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0000, 1, 0),
+        "create restarted UART MMIO",
+    );
+    expect_eq(
+        syscall(SYS_MMIO_MAP, restart_as, restart_mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map UART into restarted driver",
+    );
+    let restart = load_into(restart_as, UART_IRQ_DRIVER_IMG, 1);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, restart, 0, irq, RIGHT_WAIT),
+        0,
+        "grant fresh irq notification to restarted driver",
+    );
+    start_task(restart, "start restarted interrupt-driven UART driver");
+    if wait_status(restart) != 0 {
+        fail("restarted interrupt-driven UART driver did not exit cleanly");
+    }
+    cleanup_task(restart, restart_as);
+    delete_cap(restart_mmio, "delete restarted UART MMIO");
+    delete_cap(irq, "delete restarted UART irq binding");
+    done("PLIC UART interrupt drives user output, blocked-driver death unbinds, restart reuses source");
+}
+
 fn test_invalid_syscall_matrix() {
     // Every handle here is far outside the small fixed capability table, so
     // the kernel must reject before dereferencing any attacker-controlled
@@ -1242,6 +1316,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_frame_donation_and_reuse();
     test_invalid_syscall_matrix();
     test_mmio_capability_and_user_uart();
+    test_interrupt_driven_user_uart();
 
     log("init: all checks passed\n");
     exit(0)

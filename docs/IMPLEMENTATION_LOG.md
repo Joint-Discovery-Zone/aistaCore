@@ -256,3 +256,11 @@
 - 新增 `kernel/users/uart_driver.rs`：真正运行在 U-mode 的 16550 轮询发送驱动，映射页 VA 0x30000000，经 volatile LSR/THR 输出 `aista: user-mmio-uart-ok` 后以 0 退出。这里的设备页由能力授权映射，驱动不直接接触裸物理地址或内核对象。
 - U-mode `init` 验收覆盖非对齐/RAM 基址拒绝、只读派生能力写映射拒绝、只读映射成功、已占虚拟页拒绝且不破坏原映射，再把读写权限映射进驱动 AS、装载启动并回收任务。真实串口 marker 由 QEMU 输出确认；smoke -smp 1/2/4 全过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 `exited=620 faulted=4 killed=4 bad=4`。证据 `docs/evidence/g4/qemu-mmio-uart-smoke.log`。另对含该新增用户驱动的同一构建复跑 8 轮四核压力，全部通过：`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g4/qemu-mmio-uart-stress.log`。
 - 本增量**不表示 G4 完成**：尚无 PLIC 到 U-mode 的中断路径/通知 ACK 交付、无完整驱动生命周期/死亡撤销映射与重启、无块/网络设备 DMA；G1 剩余审计与注入、G3 完整内存对象与零拷贝数据面、G5–G7 亦未完成。下一步应将设备 MMIO 映射与驱动服务/死机恢复联调，并补齐失败注入验证。
+
+## 2026-12-19 — G4 增量：真实 PLIC 中断推进 U-mode UART、修复重复投递与阈值
+
+- 新增 `kernel/users/uart_irq_driver.rs` 真实中断驱动：消息首字节启动 16550，随后每个字节由内核通知等待唤醒后写入；最后关闭设备 IER，再 ACK 释放 PLIC 源。启动方式与约束见 `docs/adr/0004-user-mode-uart-irq.md`。它是 U-mode 测试驱动，内核不包含 UART 事务/驱动策略。
+- 真实验收暴露并修复两个 PLIC 错误：`handle_external_irq_locked` 将完成写到了 `claim_addr + 4`（实际是上下文偏移 8），导致 gateway 永远保持 claimed，只有第一次中断有效；现写回 claim 地址偏移 4。OpenSBI 遗留 S-mode context threshold=7，而委托源优先级为 1，导致 pending/enable 均置位仍不触发；现 `plic_set_enable_all` 启用源时把在线 hart 的 S context threshold 设为 0。两者均不是通过 host 模型推断，而是 QEMU pending/enable/threshold 与逐字节输出观测定位。
+- `test_interrupt_driven_user_uart`：创建 UART IRQ10 通知并授予驱动 slot 0，映射读写 MMIO，验证中断推动真实输出 `aista: user-irq-uart-ok`；随后启动仅阻塞等待通知的驱动，YIELD 后杀死，等待 `status_killed`，清理 TCB/AS 并删除唯一 IRQ 能力，确认能重新绑定 IRQ10；重启的新驱动重新获得 MMIO 与通知能力并输出 `aista: user-irq-uart-restarted`。测试同时证明阻塞等待撤销、能力引用释放/解绑、源复用与重启。
+- `bash scripts/regression.sh smoke`：QEMU -smp 1/2/4 全通过，`QEMU_SMOKE_OK harts=[1 2 4]`，计数 `exited=622 faulted=4 killed=5 bad=4`；新增一个预期被杀死驱动。证据 `docs/evidence/g4/qemu-plic-irq-uart-smoke.log`。同一代码 `regression.sh stress` 8/8 轮四核通过，`AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g4/qemu-plic-irq-uart-stress.log`。
+- 仍未完成完整 G4：未实现真实外部输入/U-mode 中断入口、共享中断绑定、DMA/块设备及服务级故障重启；也尚无 G1 剩余故障注入/G3 完整数据面/G5–G7。当前满足的是“真实设备由 U-mode 驱动、由委托中断推进、阻塞死亡清理且可重启”的关键机制增量，不宣称阶段全部通过。

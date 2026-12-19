@@ -867,6 +867,13 @@ pub unsafe fn plic_set_enable_all(irq: usize, enable: bool) {
             bits &= !bit;
         }
         plic_write(addr, bits);
+        if enable {
+            // OpenSBI leaves the S-mode context threshold non-zero on this
+            // platform. With priority 1 and a threshold of 7 every enabled
+            // source stays pending forever from the hart's point of view.
+            // Arm the S context only when a delegated source is enabled.
+            plic_write(PLIC_CONTEXT_BASE + ctx * 0x1000, 0);
+        }
     }
 }
 
@@ -886,7 +893,10 @@ pub unsafe fn handle_external_irq_locked(hart: usize) {
         }
     }
     plic_set_enable_all(irq, false);
-    plic_write(claim_addr + 4, irq as u32); // complete
+    // PLIC claim and complete share offset 4: reading claims, writing the
+    // claimed id completes. Writing offset 8 leaves the gateway claimed and
+    // prevents every later interrupt from the same source.
+    plic_write(claim_addr, irq as u32);
     if let Some(i) = found {
         notify_signal_locked(i, 1u64 << (irq & 63));
     } else {
