@@ -8,8 +8,9 @@
 mod sdk;
 
 use core::panic::PanicInfo;
+use sdk::audit::AuditClient;
 use sdk::kv::KvStore;
-use sdk::{exit, log, Cap, Notification, Receiver, Server};
+use sdk::{exit, log, Cap, Notification, Receiver, Sender, Server};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -34,12 +35,19 @@ pub extern "C" fn service_main(arg: usize) -> ! {
         exit(12)
     }
     log("aista: kv-service-ready\n");
+    // Handle 2 is a send-only capability to an independent audit service.
+    // Audit happens before the local store mutates, so a dead audit peer does
+    // not leave a successful mutation with an unacknowledged request.
+    let audit = AuditClient::new(Sender::from_cap(Cap::from_raw(2)));
     let mut store = KvStore::new();
     loop {
         let (request, reply) = match server.receive() {
             Ok(pair) => pair,
             Err(_) => exit(2),
         };
+        if audit.record((request.words[1] & 0xff) as u8, request.words[2]).is_err() {
+            exit(4);
+        }
         let (response, stop) = store.handle(&request);
         if reply.send(&response).is_err() {
             exit(3);

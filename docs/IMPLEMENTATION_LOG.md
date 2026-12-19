@@ -280,3 +280,10 @@
 - 新增 `kernel/test-uart-rx.py`、`kernel/test-uart-rx.sh`：QEMU serial socket 控制器在观察到 ready 后向真实 UART 写入数据，持续读取完整串口直至检查回显、DONE 与干净退出。RX suite 编译门控在 `AISTA_UART_RX_SUITE=1`，普通 smoke/stress 计数不变，避免无输入后端误等。
 - 证据 `docs/evidence/g4/qemu-external-uart-rx.log`：`UART_RX_OK smp=1/2/4`、`UART_RX_SUITE_OK harts=[1 2 4]`；`docs/evidence/g4/qemu-post-rx-smoke.log`：普通 smoke 三配置通过 `QEMU_SMOKE_OK harts=[1 2 4]`，无回归。
 - 明确未完成：持久 U-mode 驱动服务、共享中断/DMA/块设备、真正 WFI 空闲与 S-mode 中断唤醒、其余 G4/G5 服务栈/G3/G1/G6/G7 仍未完成。
+
+## 2026-12-19 — G5 增量：独立审计服务与 KV 的服务间同步 RPC
+
+- 新增 `kernel/users/audit_service.rs`：独立 U-mode 固定状态审计服务，只收能力化消息，校验协议/nonce/保留参数并记录已到达 KV 请求，提供计数、ping 和优雅关闭；不知道 KV 表或内核对象布局。
+- SDK 新增 `audit::{AuditLog, AuditClient}`。KV 服务把 handle 2 的只发送能力封装为 `AuditClient`，处理每次 KV 请求时先同步调用审计服务；只有审计成功才调用 `KvStore::handle` 修改本地状态并回复。审计服务死亡或调用失败时 KV 任务退出，等待中的调用由回复能力撤销得到确定错误，不先提交一个状态变更。
+- `test_sdk_kv_service_and_recovery` 分别启动普通链和旧/新 KV 恢复链，均由初始化任务分发独立审计端点。普通客户端与恢复后的客户端都通过高层 API 查询审计计数非零，再关闭审计服务。普通链增加 1 个审计任务，恢复链增加 1 个，二者正常退出，故 smoke 预期从 `exited=626` 更新为 628；其余负例计数不变。
+- 验证：`bash scripts/regression.sh smoke` rc=0，`-smp 1/2/4` 均通过，普通串口 `AISTA_DONE exited=628 faulted=4 killed=6 bad=4`，证据 `docs/evidence/g5/qemu-three-service-smoke.log`；`bash scripts/regression.sh stress` rc=0，`-smp 4` 完整回归重复 8 次通过 `AISTA_STRESS_OK runs=8 harts=4`，证据 `docs/evidence/g5/qemu-three-service-stress.log`。

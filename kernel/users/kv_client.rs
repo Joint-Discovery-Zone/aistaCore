@@ -10,6 +10,7 @@
 mod sdk;
 
 use core::panic::PanicInfo;
+use sdk::audit::AuditClient;
 use sdk::kv::{KvClient, CAPACITY};
 use sdk::{exit, log, log_dec, Cap, Error, Message, Receiver, Sender};
 
@@ -51,6 +52,7 @@ fn exercise(store: &KvClient, full: bool) -> bool {
 #[inline(never)]
 pub extern "C" fn service_main(arg: usize) -> ! {
     let mut store = KvClient::new(Sender::from_cap(Cap::from_raw(0)));
+    let audit = AuditClient::new(Sender::from_cap(Cap::from_raw(3)));
     if arg == 0 {
         if !exercise(&store, true) {
             log("kv_client: normal request sequence failed\n");
@@ -60,6 +62,14 @@ pub extern "C" fn service_main(arg: usize) -> ! {
             exit(5);
         }
         store.close();
+        let audited = audit.count();
+        if audited.map_or(true, |count| count == 0) {
+            exit(14);
+        }
+        if audit.shutdown().is_err() {
+            exit(15);
+        }
+        audit.close();
         log("aista: kv-sdk-client-ok\n");
         exit(0)
     }
@@ -116,6 +126,14 @@ pub extern "C" fn service_main(arg: usize) -> ! {
         exit(13);
     }
     replacement.close();
+    let audited = audit.count();
+    if audited.map_or(true, |count| count == 0) {
+        exit(14);
+    }
+    if audit.shutdown().is_err() {
+        exit(15);
+    }
+    audit.close();
     log("aista: kv-sdk-client-recovered\n");
     exit(0)
 }

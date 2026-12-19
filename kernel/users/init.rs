@@ -37,6 +37,7 @@ static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait
 static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
 static UART_IRQ_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_irq_driver.bin"));
 static UART_RX_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_rx_driver.bin"));
+static AUDIT_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/audit_service.bin"));
 static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_service.bin"));
 static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
 
@@ -1176,12 +1177,26 @@ fn test_sdk_kv_service_and_recovery() {
     log("init: sdk service chain\n");
     // Normal path: a real U-mode resource service and a separate ordinary
     // client communicate only through typed SDK RPC and transferred handles.
+    // A third service is called synchronously by KV before each request is
+    // applied, so the resource server itself depends on service-to-service RPC.
+    let audit_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "audit endpoint");
+    let (audit_as, audit_svc) = load_task(AUDIT_SERVICE_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, audit_svc, 0, audit_ep, RIGHT_RECV),
+        0,
+        "grant audit service receive",
+    );
     let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "kv endpoint");
     let (svc_as, svc) = load_task(KV_SERVICE_IMG, 0);
     expect_eq(
         syscall(SYS_CAP_GRANT, svc, 0, ep, RIGHT_RECV),
         0,
         "grant kv service receive",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, svc, 2, audit_ep, RIGHT_SEND),
+        2,
+        "grant kv service audit client",
     );
     let client_send = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive kv client");
     let (client_as, client) = load_task(KV_CLIENT_IMG, 0);
@@ -1190,17 +1205,33 @@ fn test_sdk_kv_service_and_recovery() {
         0,
         "grant kv client send",
     );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, client, 3, audit_ep, RIGHT_SEND),
+        3,
+        "grant kv client audit client",
+    );
+    start_task(audit_svc, "audit service start");
     start_task(svc, "kv service start");
     start_task(client, "kv client start");
     if wait_status(client) != 0 { fail("kv SDK client normal workflow"); }
     if wait_status(svc) != 0 { fail("kv service normal shutdown"); }
+    if wait_status(audit_svc) != 0 { fail("audit service normal shutdown"); }
+    cleanup_task(audit_svc, audit_as);
     cleanup_task(client, client_as);
     cleanup_task(svc, svc_as);
     delete_cap(client_send, "delete derived kv client send");
     delete_cap(ep, "delete normal kv endpoint");
+    delete_cap(audit_ep, "delete normal audit endpoint");
 
     // Failure/recovery path: old server removes an in-flight call then stalls
     // without replying. Killing it must fail that call deterministically.
+    let audit_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "recovery audit endpoint");
+    let (audit_as, audit_svc) = load_task(AUDIT_SERVICE_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, audit_svc, 0, audit_ep, RIGHT_RECV),
+        0,
+        "grant recovery audit receive",
+    );
     let old_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "old kv endpoint");
     let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "kv recovery notify");
     let (old_as, old_svc) = load_task(KV_SERVICE_IMG, 1);
@@ -1208,6 +1239,11 @@ fn test_sdk_kv_service_and_recovery() {
         syscall(SYS_CAP_GRANT, old_svc, 0, old_ep, RIGHT_RECV),
         0,
         "grant old svc receive",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, old_svc, 2, audit_ep, RIGHT_SEND),
+        2,
+        "grant old svc audit client",
     );
     expect_eq(
         syscall(SYS_CAP_GRANT, old_svc, 1, note, RIGHT_NOTIFY | RIGHT_WAIT),
@@ -1226,10 +1262,16 @@ fn test_sdk_kv_service_and_recovery() {
         "grant recovery client old service",
     );
     expect_eq(
+        syscall(SYS_CAP_GRANT, rec_client, 3, audit_ep, RIGHT_SEND),
+        3,
+        "grant recovery client audit client",
+    );
+    expect_eq(
         syscall(SYS_CAP_GRANT, rec_client, 1, control_recv, RIGHT_RECV),
         1,
         "grant recovery control receive",
     );
+    start_task(audit_svc, "recovery audit service start");
     start_task(old_svc, "old kv service start");
     start_task(rec_client, "recovering kv client start");
     let mut word = 0u64;
@@ -1252,6 +1294,11 @@ fn test_sdk_kv_service_and_recovery() {
         syscall(SYS_CAP_GRANT, new_svc, 0, new_ep, RIGHT_RECV),
         0,
         "grant replacement svc receive",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, new_svc, 2, audit_ep, RIGHT_SEND),
+        2,
+        "grant replacement svc audit client",
     );
     start_task(new_svc, "replacement kv service start");
     // CAP_SEND moves only a leaf capability. Derive a least-privilege send
@@ -1280,6 +1327,8 @@ fn test_sdk_kv_service_and_recovery() {
     );
     if wait_status(rec_client) != 0 { fail("existing client did not recover on replacement"); }
     if wait_status(new_svc) != 0 { fail("replacement kv service shutdown"); }
+    if wait_status(audit_svc) != 0 { fail("recovery audit service shutdown"); }
+    cleanup_task(audit_svc, audit_as);
     cleanup_task(rec_client, rec_as);
     cleanup_task(new_svc, new_as);
     delete_cap(control_recv, "delete recovery control receive");
@@ -1287,6 +1336,7 @@ fn test_sdk_kv_service_and_recovery() {
     delete_cap(new_ep, "delete replacement kv endpoint");
     delete_cap(old_ep, "delete old kv endpoint");
     delete_cap(note, "delete recovery notify");
+    delete_cap(audit_ep, "delete recovery audit endpoint");
     done("U-mode KV service, typed SDK client, in-flight death and capability recovery");
 }
 

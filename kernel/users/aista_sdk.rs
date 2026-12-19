@@ -485,3 +485,114 @@ pub mod kv {
         }
     }
 }
+
+pub mod audit {
+    //! A second small service used to demonstrate service-to-service RPC. The
+    //! KV server holds a send capability to this endpoint and records each
+    //! accepted request before applying its local store policy.
+    use super::*;
+
+    pub const MAGIC: u64 = 0x4155_4453_4155_4431;
+    const OP_RECORD: u8 = 1;
+    const OP_COUNT: u8 = 2;
+    const OP_PING: u8 = 3;
+    const OP_SHUTDOWN: u8 = 4;
+    const ST_OK: u64 = 0;
+    const ST_BAD: u64 = 4;
+
+    /// Fixed-size service state: monotonic count of recorded KV requests.
+    pub struct AuditLog {
+        count: u64,
+    }
+
+    impl AuditLog {
+        pub const fn new() -> AuditLog {
+            AuditLog { count: 0 }
+        }
+
+        fn response(code: u64, status: u64, value: u64) -> Message {
+            Message::new([MAGIC, code, status, value])
+        }
+
+        /// Validate and apply one request. No allocation or kernel policy is
+        /// involved; the response is delivered before a requested shutdown.
+        pub fn handle(&mut self, request: &Message) -> (Message, bool) {
+            let words = request.words;
+            let code = words[1];
+            let op = (code & 0xff) as u8;
+            if words[0] != MAGIC || op == 0 || code >> 8 == 0 {
+                return (Self::response(code, ST_BAD, 0), false);
+            }
+            let kind = words[2];
+            let key = words[3];
+            match op {
+                OP_RECORD => {
+                    if kind == 0 || kind > 5 {
+                        return (Self::response(code, ST_BAD, 0), false);
+                    }
+                    self.count = self.count.wrapping_add(1);
+                    if self.count == 0 {
+                        return (Self::response(code, ST_BAD, 0), false);
+                    }
+                    (Self::response(code, ST_OK, self.count), false)
+                }
+                OP_COUNT if kind == 0 && key == 0 => {
+                    (Self::response(code, ST_OK, self.count), false)
+                }
+                OP_PING if kind == 0 && key == 0 => {
+                    (Self::response(code, ST_OK, self.count), false)
+                }
+                OP_SHUTDOWN if kind == 0 && key == 0 => {
+                    (Self::response(code, ST_OK, self.count), true)
+                }
+                _ => (Self::response(code, ST_BAD, 0), false),
+            }
+        }
+    }
+
+    /// Typed client for the audit service. Like every KV handle this names one
+    /// service incarnation; requests never silently switch to another server.
+    pub struct AuditClient {
+        rpc: Client,
+        next_nonce: Cell<u64>,
+    }
+
+    impl AuditClient {
+        pub const fn new(sender: Sender) -> AuditClient {
+            AuditClient { rpc: Client::new(sender), next_nonce: Cell::new(1) }
+        }
+
+        fn request(&self, op: u8, kind: u64, key: u64) -> Result<u64> {
+            let nonce = self.next_nonce.get();
+            self.next_nonce.set(nonce.wrapping_add(1).max(1));
+            let code = op as u64 | nonce << 8;
+            let reply = self.rpc.call(&Message::new([MAGIC, code, kind, key]))?;
+            let words = reply.words;
+            if words[0] != MAGIC || words[1] != code {
+                return Err(Error::Invalid);
+            }
+            if words[2] == ST_OK { Ok(words[3]) } else { Err(Error::Invalid) }
+        }
+
+        /// Record one KV operation kind (1..=5) and key; returns the new count.
+        pub fn record(&self, kind: u8, key: u64) -> Result<u64> {
+            self.request(OP_RECORD, kind as u64, key)
+        }
+
+        pub fn count(&self) -> Result<u64> {
+            self.request(OP_COUNT, 0, 0)
+        }
+
+        pub fn ping(&self) -> Result<u64> {
+            self.request(OP_PING, 0, 0)
+        }
+
+        pub fn shutdown(&self) -> Result<u64> {
+            self.request(OP_SHUTDOWN, 0, 0)
+        }
+
+        pub fn close(self) {
+            self.rpc.close()
+        }
+    }
+}

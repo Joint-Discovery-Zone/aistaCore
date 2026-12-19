@@ -22,6 +22,8 @@ bash scripts/regression.sh smoke
 
 其中 `kernel/users/kv_service.rs` 是资源服务，`kernel/users/kv_client.rs` 是普通客户端。`init` 只负责策略：分配/装载镜像、派生发送/接收能力、把能力授给各任务，然后启动。客户端进程不手写任何 `ecall` 或原始消息寄存器；它只调用 `KvClient` 的 `ping/put/get/delete/shutdown`。
 
+同一套最小服务栈还包含独立审计服务 `kernel/users/audit_service.rs`。初始化任务创建第三个端点，给审计服务接收能力、给 KV 服务槽 2 和客户端槽 3 只发送能力。KV 服务处理每个请求时先通过 `AuditClient::record` 同步调用审计服务，成功后才修改 KV 表并回复原调用者；审计服务保持自己的计数，不知道 KV 的内部状态。客户端在关闭 KV 后用 `AuditClient::count` 检查确实发生过记录，再调用 `shutdown` 并关闭句柄。KV 被杀死并替换时审计服务仍然存活；新 KV 实例必须重新获得审计能力才能工作。这验证了“客户端 → KV 服务 → 审计服务”的三层同步 IPC，而不只是一个服务自说自话。
+
 可观察输出包括：
 
 ```text
@@ -45,6 +47,7 @@ init: U-mode KV service, typed SDK client, in-flight death and capability recove
 
 1. 在新文件中引入 `aista_sdk.rs`，导出 `service_main(arg)`；从约定的能力槽包装 `Receiver` 和 `Server`。
 2. 用 `Server::receive()` 取得 `(Message, Reply)`，解析请求，检查长度/协议版本/域范围，再调用 `Reply::send()`。不要先回复再等待其他服务；跨服务组合应由上层状态机或独立任务编排。
+   需要下游协作时，服务可以保留尚未使用的一次性 `Reply`，先完成下游同步调用并得到结果，再回复原始调用者。KV 到审计的路径就是这种组合；但 Reply 发送后即消耗，不能再用它查询下游或再次回复。
 3. 普通客户端只接收 `Sender` 能力并构造 `Client`；把请求编码和重试放在自己的服务模块，不把裸句柄暴露给调用者。
 4. 在 `kernel/build-standalone.sh` 的镜像列表加入程序；在 `kernel/users/init.rs` 中通过 `load_task`/`load_into`、`CAP_GRANT` 和 `TASK_START` 装载并授权。不要将 ELF 解析或业务逻辑移到内核。
 5. 在 `kernel/test-qemu.sh` 加自动断言与预期退出计数。加载镜像必须是可执行的用户 ELF 原始映像，并导出 `service_main` 入口。
