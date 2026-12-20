@@ -116,6 +116,10 @@ pub const SYS_TASK_PRIORITY: usize = 44;
 /// Packed little-endian bytes: tasks, endpoints, notifications, address spaces,
 /// frames in use, arena pages in use, then zero padding.
 pub const SYS_ACCOUNTING: usize = 45;
+/// Bind a live task to a non-empty subset of online physical harts using a
+/// TCB handle carrying RIGHT_TCTL: a1 is a hart bitmask (bit h selects hart h).
+/// Takes effect the next time the task is selected by the scheduler.
+pub const SYS_TASK_AFFINITY: usize = 46;
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

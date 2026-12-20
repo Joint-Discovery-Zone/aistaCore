@@ -5,7 +5,7 @@
 ## 总体结论
 
 - 裸机 QEMU RV64 微内核主线真实存在；S-mode 特权操作与 U-mode 装载/驱动/服务策略分离，普通内核无注入钩子。
-- 最新完整普通回归：`scripts/regression.sh smoke` 在 `-smp 1/2/4` 通过（635/5/9/4 均为预期负例）；四核 stress 8/8 通过；独立 UART RX 与 opt-in fault suite 有各自实跑证据（E2）。
+- 最新完整普通回归：`scripts/regression.sh smoke` 在 `-smp 1/2/4` 通过（637/6/10/4 均为预期负例；含新增 affinity/直投故障/过期回复槽/AS 池耗尽用例，fault suite 计数 638/6/10/4）；四核 stress 8/8 通过；独立 UART RX 与 opt-in fault suite 有各自实跑证据（E2）。
 - 没有 E3 目标板数据；没有完整 v1.0 ABI 冻结、性能改进前后一致收益或形式化验证。全局单锁、固定对象池与静态内核缓冲区保留。
 
 ## R-01 … R-29
@@ -27,7 +27,7 @@
 | R-13 | 权利与生命周期引用分离 | 已实现/待强化 | cap/TCB/PTE/共享 AS 引用分离；活动 AS 最后引用销毁但 frame cap 仍钉住帧的 Case4；释放后新 AS 重映射实跑。 | 高层服务监督/资源管理器仍最小，整体生命周期未生产验证。 |
 | R-14 | 对象状态机明确、销毁可查 | 部分（状态表已补） | Task/Endpoint/Reply/Notification/AS/Frame/MMIO 有状态/世代/清理路径；资源与生命周期负例。`docs/MICROKERNEL.md` §3.1 已补对象状态、合法转移入口、线性化与回收失效表。 | 表为实现审计摘要，不是形式化/模型检查证明；缺逐对象时序图与弱内存模型验证，跨类型完整收口未签收。 |
 | R-15 | 真实可阻塞/抢占/退出线程 | 已实现/待强化 | 每任务 trap frame/内核栈/TCB；时钟抢占、阻塞、退出、杀死、共享 AS；wait 环拒绝并完整回滚；随机风暴发现并修复 YIELD 的返回未写回问题，现可观察返回 0。 | 无用户调度策略接口、优先级或亲和性；只有自然调度下协作式迁移观测，未构造强制迁移测试。 |
-| R-16 | 调度机制与策略分离 | 已实现（QEMU，最小机制） | 策略状态独立于选取/切换机制；默认 RoundRobin；`SYS_SCHED_POLICY=43`（需 ALLOC_TASK authority）可在运行时选择 FixedPriority，`SYS_TASK_PRIORITY=44`（需 TCTL）设置 TCB 0..=7 权重；新任务默认 0、init 为 7，复用清零；QEMU `-smp1/2/4` 用 guard 占 hart 测试排序/拒绝并恢复默认均通过。 | 权重/模式由特权任务经内核接口设置，尚无独立用户态可下载策略者或全局严格优先级屏障；不宣称实时性、优先级反转安全或公平性。 |
+| R-16 | 调度机制与策略分离 | 已实现（QEMU，最小机制） | 策略状态独立于选取/切换机制；默认 RoundRobin；`SYS_SCHED_POLICY=43`（需 ALLOC_TASK authority）可在运行时选择 FixedPriority，`SYS_TASK_PRIORITY=44`（需 TCTL）设置 TCB 0..=7 权重；`SYS_TASK_AFFINITY=46`（需 TCTL）把 TCB 绑定到非零且仅在线的 hart 位图，`pick_ready_locked` 只选当前 hart 位被置位的 Ready 任务（与两种策略正交，下一次选中生效）；新任务默认权重 0、亲和性全部 hart，init 权重 7，复用清零/恢复；QEMU `-smp1/2/4` 用 guard 占 hart 测试排序/拒绝、用单 hart 探针跨抢占观察 SYS_HARTID 恒定并恢复默认均通过。 | 权重/模式/亲和性由特权任务经内核接口设置，尚无独立用户态可下载策略者、全局严格优先级屏障或动态在线 hart 策略；不宣称实时性、优先级反转安全或公平性。 |
 | R-17 | SMP 进入实现 | 已实现/待强化 | 四 hart 启动/定时/IPI/跨核唤醒/同步 shootdown；四核 stress 8/8、定向跨核门控测试；每 hart 用户任务实跑。 | 无亲和性策略、明确迁移保证与大核心扩展性；单锁限制。 |
 | R-18 | 单核不限制最终多核架构 | 部分 | 多 hart 实跑；每 hart 栈/当前任务/IDLE 标记。 | 全部共享对象仍单锁；G6 未取得一致吞吐提升，不能称可扩展。 |
 | R-19 | IPC 支撑真实服务 | 已实现/待强化 | 同步/非阻塞端点、同步 call/recv_reply/one-shot reply、通知、至多 2 叶能力原子转移；KV->独立审计链+普通客户端恢复实跑。 | 内联 32B、固定队列深度；无通用大消息/流控/健壮监督；稳定性有限。 |
@@ -38,8 +38,8 @@
 | R-24 | 性能指标可比较 | 部分（基线+只读快路径+并行负例） | `scripts/bench-ipc.sh` 测空 syscall/通知/yield/RPC 分布吞吐，并新增 1 vs 4 独立 RPC 对的起跑门到退出聚合吞吐与观测 hart 位图；`docs/evidence/perf/ipc-parallel-baseline.md` 三次/配置显示四对吞吐仅约单对 1.05×/1.19×/1.10×（smp1/2/4 中位），未随核数扩展。 | 仅 QEMU 相对时基；共享 IPC/RPC 的全局锁/迁移瓶颈尚未优化，并行测量无亲和性、无硬件绝对性能或实时性结论。 |
 | R-25 | 性能优化前有依据、不改语义 | **已实现（QEMU，专项）** | 改动前先测同版 IPC 基线；只读核号/时基旁路全局锁（`trap_handler` 纯观察快路径），前后各 3 次：4 hart 空只读调用中位 1395→402 ns/op，1 hart 774→412，2 hart 823→360；完整回归/随机通过，详见 `docs/evidence/perf/ipc-fastpath.md`。 | 仅覆盖无共享状态的只读调用；IPC/通知/RPC/映射仍经全局锁，未证明其多核线性扩展；不以固定周期目标或硬实机性能签收。 |
 | R-26 | 证据等级真实 | 已实现/待强化 | 日志/追踪区分 E1/E2/E3；E3 明确缺失；每增量记录失败、限制与命令。 | 持续执行；未有目标硬件证据与独立复现者报告。 |
-| R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..45 号调用（45 为只读池占用快照 ACCOUNTING）与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |
-| R-28 | 契约单一事实来源 | 部分（调用表机器检查） | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。`scripts/check-abi.py` 在每个 `scripts/regression.sh` 模式前核对常量/文档 §4 的 44 个名称与编号（1..45，无重复）、§4.1 的 9 个错误符号/数值及 `objects.rs`/`main.rs` 的 44 个分派符号，证据 `docs/evidence/g7/abi-drift-check.log`。 | 机器检查仅覆盖调用名/编号/分派存在性；错误符号/数值已由同一脚本核对，结构偏移、各调用错误集合/优先级与参数语义仍手工审计，尚非生成的类型化 ABI。 |
+| R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..46 号调用（45 为只读池占用快照 ACCOUNTING，46 为 `TASK_AFFINITY`）与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |
+| R-28 | 契约单一事实来源 | 部分（调用表机器检查） | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。`scripts/check-abi.py` 在每个 `scripts/regression.sh` 模式前核对常量/文档 §4 的 45 个名称与编号（1..46，无重复）、§4.1 的 9 个错误符号/数值及 `objects.rs`/`main.rs` 的 45 个分派符号，证据 `docs/evidence/g7/abi-drift-check.log`。 | 机器检查仅覆盖调用名/编号/分派存在性；错误符号/数值已由同一脚本核对，结构偏移、各调用错误集合/优先级与参数语义仍手工审计，尚非生成的类型化 ABI。 |
 | R-29 | 模型有价值但不替代实机 | 部分 | 历史宿主 6 测试明确不计内核证据；核心结论来自 QEMU U-mode 实跑；存在确定性通知门与注入钩子。 | 无属性模型/fuzz 最小复现工坊与长期随机并发结果；宿主旧模型未纳入当前回归核心。 |
 
 ## 门禁状态（2026-12-19，`7b5b8cc` main）
@@ -53,7 +53,7 @@
 | G4 用户态驱动/中断 | QEMU 最小纵向完成 | MMIO、UART 真实轮询/中断/RX/死亡解绑重启，1/2/4 hart；单设备，无 DMA/通用驱动框架/E3。 |
 | G5 服务栈/SDK | QEMU 最小栈完成 | no_std SDK、KV+独立审计+普通客户端、在途死亡恢复、共享帧服务、驱动服务；缺通用监督/冻结 ABI/更广服务。 |
 | G6 性能工程/扩展性 | **经证据支持专项优化，部分完成** | `7b5b8cc` 只读调用旁路全局锁，三 hart 配置前后对照见 `docs/evidence/perf/ipc-fastpath.md`；通知/RPC/映射仍串行，无全面 SMP 扩展性/E3。 |
-| G7 发布收口 | 审计已更新，未签收 | `docs/RELEASE_AUDIT.md` 按 `7b5b8cc` 记录功能、证据、明确缺口；ABI 表已对齐 1..45 号但逐错误契约仍保留；调度最小可切换策略已实现；缺通用资源、共享 IPC 优化、逐错误/参数 ABI 矩阵与完整最终签收（调用表漂移已机器检查）。 |
+| G7 发布收口 | 审计已更新，未签收 | `docs/RELEASE_AUDIT.md` 按 `7b5b8cc` 记录功能、证据、明确缺口；ABI 表已对齐 1..46 号但逐错误契约仍保留；调度最小可切换策略已实现；缺通用资源、共享 IPC 优化、逐错误/参数 ABI 矩阵与完整最终签收（调用表漂移已机器检查）。 |
 
 ## 复现入口
 
@@ -64,6 +64,7 @@ AISTA_STRESS_RUNS=8 bash scripts/regression.sh stress
 bash scripts/bench-ipc.sh
 bash kernel/test-uart-rx.sh
 bash kernel/test-fault.sh
+QEMU_SMP_LIST="1 2 4" bash kernel/test-deadlock.sh
 ```
 
 普通与 opt-in 套件的证据记录在 `docs/IMPLEMENTATION_LOG.md`；没有运行的检查不得写成通过。

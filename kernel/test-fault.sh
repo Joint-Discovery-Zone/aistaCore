@@ -20,7 +20,7 @@ for harts in $smp_list; do
   for needle in \
     "init: opt-in RECV_REPLY copy fault returns ERR_FAULT, retains queued call and retries once passed" \
     "init: all checks passed" \
-    "AISTA_DONE exited=631 faulted=5 killed=9 bad=4 harts_used=$harts "; do
+    "AISTA_DONE exited=638 faulted=6 killed=10 bad=4 harts_used=$harts "; do
     if ! grep -aqF "$needle" "$log"; then echo "FAIL: missing fault-suite serial marker for -smp $harts: $needle" >&2; exit 1; fi
   done
   echo "OK: injected-fault -smp $harts"

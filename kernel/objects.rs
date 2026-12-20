@@ -9,7 +9,6 @@
 use crate::*;
 use aista_abi::*;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
-use memory::*;
 #[cfg(aista_fault_suite)]
 static INJECT_USER_COPY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 #[cfg(aista_fault_suite)]
@@ -143,7 +142,12 @@ pub struct Task {
     pub recv_reply_slot: u16,
     /// Fixed-priority policy weight, 0..=7. Ignored by round-robin policy.
     pub priority: u8,
+    /// Hart affinity bitmask. A task is only selected on a hart whose bit is
+    /// set; reset to every hart whenever a TCB slot is reused.
+    pub affinity: u8,
 }
+
+pub const AFFINITY_ALL: u8 = ((1 << crate::MAX_HARTS) - 1) as u8;
 
 pub const EMPTY_TASK: Task = Task {
     gen: 0,
@@ -160,6 +164,7 @@ pub const EMPTY_TASK: Task = Task {
     wait_mask: 0,
     recv_reply_slot: NO_OBJ,
     priority: 0,
+    affinity: AFFINITY_ALL,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1225,6 +1230,8 @@ unsafe fn sys_exit(cur: usize, code: usize) -> isize {
     log(b" code=");
     log_dec(code as u64);
     log(b"\n");
+    // Never free the address space still installed in this hart's satp.
+    switch_address_space(kernel_root());
     finish_task_locked(cur, status_exit(code), FinishKind::Exited);
     0
 }
@@ -1430,7 +1437,9 @@ unsafe fn sys_as_create(cur: usize, auth_handle: usize) -> isize {
     }
     let Some(root) = create_user_root() else { return ERR_NOMEM };
     let Some(as_idx) = alloc_address_space_object(root) else {
-        raw_free(page_index(root));
+        // create_user_root owns both the root and its PLIC leaf table; release
+        // both instead of leaking the leaf table when AS slots are exhausted.
+        destroy_address_space(root);
         return ERR_NOMEM;
     };
     let slot = cap_alloc_locked(
@@ -1926,6 +1935,9 @@ unsafe fn sys_send(cur: usize, handle: usize, ptr: usize) -> isize {
         {
             let t = &mut *task_ptr(r);
             t.state = TaskState::Running; // transient unowned task while copying
+            // A plain message completes the wait, so any reserved Reply slot
+            // from SYS_RECV_REPLY must not survive into a later plain receive.
+            t.recv_reply_slot = NO_OBJ;
         }
         let ok = task_root(r)
             .map(|rr| copy_to_user(rr, recv_ptr, &msg.bytes).is_ok())
@@ -2247,15 +2259,27 @@ unsafe fn sys_call(cur: usize, handle: usize, send_ptr: usize, recv_ptr: usize) 
                 .unwrap_or(false);
             let slot = if ok {
                 let r = &*reply_ptr(ridx);
-                cap_alloc_locked(
-                    rr,
-                    KIND_REPLY,
-                    ridx,
-                    r.gen,
-                    0,
-                    NO_PARENT,
-                    true,
-                )
+                let at = if (reserved as usize) < MAX_CAPS {
+                    cap_alloc_at_locked(
+                        rr,
+                        reserved as usize,
+                        KIND_REPLY,
+                        ridx,
+                        r.gen,
+                        0,
+                        NO_PARENT,
+                        true,
+                    )
+                } else {
+                    ERR_INVAL
+                };
+                if at >= 0 {
+                    encode_handle(reserved as usize, CAP_STAMPS[rr][reserved as usize])
+                } else {
+                    // Another task installed into the reserved slot while the
+                    // receiver was blocked; fall back to any free slot.
+                    cap_alloc_locked(rr, KIND_REPLY, ridx, r.gen, 0, NO_PARENT, true)
+                }
             } else {
                 ERR_FAULT
             };
@@ -2273,9 +2297,10 @@ unsafe fn sys_call(cur: usize, handle: usize, send_ptr: usize, recv_ptr: usize) 
             }
             finish_task_locked(rr, status_fault(ERR_FAULT as usize), FinishKind::Faulted);
             // Last message reference disappears: wake the blocked caller with
-            // ERR_NOENT instead of leaving it waiting forever.
+            // ERR_NOENT and report the same value here so the trap return path
+            // cannot overwrite it with a success code.
             obj_ref_dec(KIND_REPLY, ridx);
-            return 0;
+            return ERR_NOENT;
         }
     }
 
@@ -2317,8 +2342,9 @@ unsafe fn sys_recv_reply(cur: usize, handle: usize, ptr: usize, slot: usize) -> 
         if msg.reply != NO_OBJ {
             let ridx = msg.reply as usize;
             let gen = (*reply_ptr(ridx)).gen;
-            let installed = cap_alloc_locked(
+            let at = cap_alloc_at_locked(
                 cur,
+                slot,
                 KIND_REPLY,
                 ridx,
                 gen,
@@ -2326,9 +2352,11 @@ unsafe fn sys_recv_reply(cur: usize, handle: usize, ptr: usize, slot: usize) -> 
                 NO_PARENT,
                 true,
             );
-            if installed < 0 {
+            if at < 0 {
                 return ERR_NOMEM;
             }
+            // Install at the caller-chosen slot and return its tagged handle.
+            let installed = encode_handle(slot, CAP_STAMPS[cur][slot]);
             ep_pop_front(ep);
             obj_ref_dec(KIND_REPLY, ridx);
             promote_sender_locked(ep);
@@ -2524,6 +2552,31 @@ unsafe fn sys_task_priority(cur: usize, handle: usize, priority: usize) -> isize
     0
 }
 
+/// Restrict a live task to a non-empty subset of online physical harts. The
+/// mask is applied the next time the scheduler selects the task; a task that
+/// is currently running on an excluded hart keeps that hart until it yields,
+/// blocks or is preempted.
+unsafe fn sys_task_affinity(cur: usize, handle: usize, mask: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_TASK, RIGHT_TCTL as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let known_harts = (1usize << crate::MAX_HARTS) - 1;
+    if mask == 0 || mask & !known_harts != 0 {
+        return ERR_INVAL;
+    }
+    let online = crate::ONLINE_MASK.load(core::sync::atomic::Ordering::Acquire);
+    if mask & !online != 0 {
+        return ERR_INVAL;
+    }
+    let t = &mut *task_ptr(cap.idx as usize);
+    if matches!(t.state, TaskState::Unused | TaskState::Dead) {
+        return ERR_BADF;
+    }
+    t.affinity = mask as u8;
+    0
+}
+
 unsafe fn sys_accounting(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     if (a0 | a1 | a2 | a3 | a4) != 0 { return ERR_INVAL; }
     let mut tasks = 0usize;
@@ -2605,6 +2658,7 @@ pub unsafe fn sys_dispatch(
         SYS_CAP_RESOLVE => sys_cap_resolve(cur, a0),
         SYS_SCHED_POLICY => sys_sched_policy(cur, a0, a1),
         SYS_TASK_PRIORITY => sys_task_priority(cur, a0, a1),
+        SYS_TASK_AFFINITY => sys_task_affinity(cur, a0, a1),
         SYS_ACCOUNTING => sys_accounting(a0, a1, a2, a3, a4),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {

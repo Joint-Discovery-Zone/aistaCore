@@ -50,6 +50,10 @@ static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrato
 static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
 static CAP_CHURN_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_churn.bin"));
 static SCHED_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/sched_worker.bin"));
+static AFFINITY_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/affinity_worker.bin"));
+static REPLY_FAULT_RECEIVER_IMG: &[u8] =
+    include_bytes!(concat!(env!("AISTA_OUT"), "/reply_fault_receiver.bin"));
+static STALE_REPLY_PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/stale_reply_probe.bin"));
 
 const AUTH: usize = 0;
 const STRESS_ROUNDS: usize = 600;
@@ -1851,14 +1855,267 @@ fn test_user_benchmark_ipc() {
     log("aista: bench-ipc-done\n");
 }
 
-#[no_mangle]
+fn accounting_arena_pages() -> usize {
+    let rc = syscall(SYS_ACCOUNTING, 0, 0, 0, 0);
+    assert!(rc > 0);
+    ((rc as usize) >> 40) & 0xff
+}
+
+fn test_as_pool_exhaustion_no_leak() {
+    // Fill every address-space object slot, then repeat failing SYS_AS_CREATE
+    // calls. A failed create allocates the root and its kernel-owned PLIC leaf
+    // table before discovering the full pool and must return both.
+    let before = accounting_arena_pages();
+    let mut held = [0usize; 24];
+    let mut count = 0usize;
+    loop {
+        let rc = syscall(SYS_AS_CREATE, AUTH, 0, 0, 0);
+        if rc < 0 {
+            expect_eq(rc, ERR_NOMEM, "address-space pool exhaustion");
+            break;
+        }
+        if count == held.len() {
+            fail("address-space object table did not exhaust");
+        }
+        held[count] = rc as usize;
+        count += 1;
+    }
+    if count == 0 {
+        fail("no address space could be created");
+    }
+    let full = accounting_arena_pages();
+    for _ in 0..3 {
+        expect_eq(
+            syscall(SYS_AS_CREATE, AUTH, 0, 0, 0),
+            ERR_NOMEM,
+            "exhausted address-space create must fail without leaking",
+        );
+    }
+    if accounting_arena_pages() != full {
+        fail("failed address-space create leaked arena pages");
+    }
+    for i in 0..count {
+        delete_cap(held[i], "delete held address-space cap");
+    }
+    if accounting_arena_pages() != before {
+        fail("address-space pool did not return to its baseline");
+    }
+    done("address-space pool exhaustion rejects cleanly and leaks no page-table pages");
+}
+
+fn test_call_direct_copy_fault_returns_noent() {
+    // A receiver parked in SYS_RECV_REPLY whose reply buffer is unmapped before
+    // SYS_CALL cannot be delivered the call. Only the receiver is faulted and
+    // the caller must observe ERR_NOENT, not a successful return.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault-call endpoint");
+    let as_h = as_create();
+    let buf_frame = frame_alloc();
+    map_page(as_h, buf_frame, VA_DATA, PROT_READ | PROT_WRITE, "map reply buffer");
+    delete_cap(buf_frame, "delete reply buffer frame cap");
+    let tcb = load_into(as_h, REPLY_FAULT_RECEIVER_IMG, VA_DATA);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, tcb, 0, ep, RIGHT_RECV),
+        0,
+        "grant fault receiver recv",
+    );
+    start_task(tcb, "start faulting reply receiver");
+    yield_times(100);
+    expect_eq(
+        syscall(SYS_UNMAP, as_h, VA_DATA, 0, 0),
+        0,
+        "unmap receiver reply buffer",
+    );
+    let mut request = [0x4242u64, 0, 0, 0];
+    let mut answer = [0u64; 4];
+    expect_eq(
+        syscall(
+            SYS_CALL,
+            ep,
+            request.as_mut_ptr() as usize,
+            answer.as_mut_ptr() as usize,
+            0,
+        ),
+        ERR_NOENT,
+        "caller released with ERR_NOENT when direct delivery copy fails",
+    );
+    let st = wait_status(tcb);
+    if status_kind(st) != STATUS_FAULTED {
+        fail("faulting reply receiver status");
+    }
+    cleanup_task(tcb, as_h);
+    delete_cap(ep, "delete fault-call endpoint");
+    done("SYS_CALL direct-delivery copy fault returns ERR_NOENT and faults only the receiver");
+}
+
+fn test_stale_reply_slot_plain_receiver() {
+    // The slot reserved by SYS_RECV_REPLY belongs only to that receive. A plain
+    // SYS_SEND that completes the receive must clear it, otherwise a later
+    // plain SYS_RECV would be mistaken for a reply waiter by a concurrent
+    // SYS_CALL and receive an unexpected Reply capability and return handle.
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "stale-slot endpoint");
+    let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "stale-slot notify");
+    let probe = load_task(STALE_REPLY_PROBE_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, probe.1, 0, ep, RIGHT_RECV),
+        0,
+        "grant stale-slot probe recv",
+    );
+    expect_eq(
+        syscall(SYS_CAP_GRANT, probe.1, 1, note, RIGHT_NOTIFY),
+        1,
+        "grant stale-slot probe notify",
+    );
+    start_task(probe.1, "start stale reply-slot probe");
+    let mut word = 0u64;
+    expect_eq(
+        syscall(
+            SYS_NOTIFY_WAIT_MASK,
+            note,
+            &mut word as *mut u64 as usize,
+            1,
+            0,
+        ),
+        0,
+        "probe entered RECV_REPLY",
+    );
+    yield_times(50);
+    let first = [0x1111_2222_3333_4444u64, 0, 0, 0];
+    expect_eq(
+        syscall(SYS_SEND, ep, first.as_ptr() as usize, 0, 0),
+        0,
+        "plain send completes blocked RECV_REPLY",
+    );
+    expect_eq(
+        syscall(
+            SYS_NOTIFY_WAIT_MASK,
+            note,
+            &mut word as *mut u64 as usize,
+            2,
+            0,
+        ),
+        0,
+        "probe consumed the plain message",
+    );
+    yield_times(100);
+    let caller = load_task(CALLER_IMG, 0x55);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, caller.1, 0, ep, RIGHT_SEND),
+        0,
+        "grant stale-slot caller send",
+    );
+    start_task(caller.1, "start stale-slot caller");
+    yield_times(100);
+    let second = [0xaaaa_bbbb_cccc_ddddu64, 0, 0, 0];
+    expect_eq(
+        syscall(SYS_SEND, ep, second.as_ptr() as usize, 0, 0),
+        0,
+        "plain send reaches the plain receiver",
+    );
+    if wait_status(probe.1) != 0 {
+        fail("plain receive was hijacked by a stale reply slot");
+    }
+    expect_eq(
+        syscall(SYS_TASK_KILL, caller.1, 0, 0, 0),
+        0,
+        "kill queued caller",
+    );
+    if status_kind(wait_status(caller.1)) != STATUS_KILLED {
+        fail("queued caller status");
+    }
+    cleanup_task(caller.1, caller.0);
+    cleanup_task(probe.1, probe.0);
+    delete_cap(note, "delete stale-slot notify");
+    delete_cap(ep, "delete stale-slot endpoint");
+    done("stale reserved reply slot does not redirect a later plain receive");
+}
+
+fn test_task_affinity() {
+    let note = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "affinity notify");
+    let worker = load_task(AFFINITY_WORKER_IMG, 0);
+    expect_eq(
+        syscall(SYS_CAP_GRANT, worker.1, 0, note, RIGHT_NOTIFY),
+        0,
+        "grant affinity notify",
+    );
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, worker.1, 0, 0, 0),
+        ERR_INVAL,
+        "affinity rejects empty mask",
+    );
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, worker.1, 1 << 4, 0, 0),
+        ERR_INVAL,
+        "affinity rejects unknown hart bit",
+    );
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, AUTH, 1, 0, 0),
+        ERR_BADF,
+        "affinity needs TCB capability",
+    );
+    let my = syscall(SYS_HARTID, 0, 0, 0, 0) as usize;
+    let mut target = None;
+    // Prefer another online hart so the binding is observable away from init.
+    for step in 1..5usize {
+        let h = (my + step) & 3;
+        let rc = syscall(SYS_TASK_AFFINITY, worker.1, 1 << h, 0, 0);
+        if rc == 0 {
+            target = Some(h);
+            break;
+        }
+        expect_eq(rc, ERR_INVAL, "affinity rejects offline hart");
+    }
+    let Some(target) = target else { fail("no online hart accepted for affinity") };
+    start_task(worker.1, "start affinity worker");
+    if wait_status(worker.1) != 0 {
+        fail("affinity worker observed a hart outside its mask");
+    }
+    let mut word = 0u64;
+    expect_eq(
+        syscall(
+            SYS_NOTIFY_WAIT_MASK,
+            note,
+            &mut word as *mut u64 as usize,
+            1usize << target,
+            0,
+        ),
+        0,
+        "affinity worker hart report",
+    );
+    if word != 1u64 << target {
+        fail("affinity worker hart bit mismatch");
+    }
+    cleanup_task(worker.1, worker.0);
+    delete_cap(note, "delete affinity notify");
+    done("per-task hart affinity keeps execution on the selected online hart across preemption");
+}
+
 #[inline(never)]
+#[no_mangle]
 pub extern "C" fn service_main(_arg: usize) -> ! {
     log("init: user mode online\n");
     let hart = syscall(SYS_HARTID, 0, 0, 0, 0);
     log("init: running on hart ");
     log_dec(hart as usize);
     log("\n");
+    if cfg!(aista_deadlock_suite) {
+        // Opt-in deadlock report check: the only task parks in SYS_CALL with no
+        // receiver, so the kernel must reap the system as AISTA_DEADLOCK.
+        log("init: opt-in deadlock probe begin\n");
+        let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "deadlock probe endpoint");
+        let mut request = [0u64; 4];
+        let mut reply = [0u64; 4];
+        let rc = syscall(
+            SYS_CALL,
+            ep,
+            request.as_mut_ptr() as usize,
+            reply.as_mut_ptr() as usize,
+            0,
+        );
+        log("init: opt-in deadlock probe resumed rc=");
+        log_dec(rc as usize);
+        log("\n");
+        exit(3)
+    }
 
     test_rights_and_echo();
     test_capability_revoke_tree();
@@ -1886,6 +2143,10 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();
     test_blob_sdk_zero_copy_shared_frame();
+    test_call_direct_copy_fault_returns_noent();
+    test_stale_reply_slot_plain_receiver();
+    test_as_pool_exhaustion_no_leak();
+    test_task_affinity();
     #[cfg(aista_fault_suite)]
     test_injected_reply_receive_retry();
     #[cfg(aista_migrate_suite)]

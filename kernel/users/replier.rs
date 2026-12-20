@@ -54,6 +54,10 @@ pub extern "C" fn service_main(arg: usize) -> ! {
         // must wake the caller with an error rather than leave it blocked.
         exit(0);
     }
+    if (rc as usize & 0xff) != 12 {
+        // The Reply capability must be installed in the slot the receiver asked for.
+        exit(12);
+    }
     let reply = rc as usize;
     if arg == 2 {
         // Receiving the call is proof that the caller's request was queued
@@ -103,6 +107,9 @@ pub extern "C" fn service_main(arg: usize) -> ! {
                 exit(9);
             }
             let handle = next as usize;
+            if (handle & 0xff) != 12 {
+                exit(12);
+            }
             answer[0] = request[0].wrapping_add(1);
             answer[1] = REPLY_MAGIC;
             answer[2] = request[2] ^ 0x55aa_55aa_1234_5678;

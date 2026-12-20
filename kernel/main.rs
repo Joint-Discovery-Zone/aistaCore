@@ -450,13 +450,17 @@ pub(crate) static SCHEDULER_POLICY: AtomicUsize = AtomicUsize::new(SCHED_ROUND_R
 
 unsafe fn pick_ready_locked(hart: usize) -> Option<usize> {
     let policy = SCHEDULER_POLICY.load(Ordering::Relaxed);
+    let hart_bit = 1u8 << hart;
     let mut chosen = None;
     if policy == SCHED_FIXED_PRIORITY {
         let mut best_priority = 0u8;
         for off in 0..MAX_TASKS {
             let idx = (SCAN_CURSOR + off) % MAX_TASKS;
             let t = &*task_ptr(idx);
-            if t.state == TaskState::Ready && (chosen.is_none() || t.priority > best_priority) {
+            if t.state == TaskState::Ready
+                && (t.affinity & hart_bit) != 0
+                && (chosen.is_none() || t.priority > best_priority)
+            {
                 chosen = Some(idx);
                 best_priority = t.priority;
             }
@@ -464,7 +468,9 @@ unsafe fn pick_ready_locked(hart: usize) -> Option<usize> {
     } else {
         for off in 0..MAX_TASKS {
             let idx = (SCAN_CURSOR + off) % MAX_TASKS;
-            if (*task_ptr(idx)).state == TaskState::Ready {
+            if (*task_ptr(idx)).state == TaskState::Ready
+                && ((*task_ptr(idx)).affinity & hart_bit) != 0
+            {
                 chosen = Some(idx);
                 break;
             }
@@ -498,7 +504,8 @@ unsafe fn finish_locked() -> ! {
             | TaskState::BlockedSend { .. }
             | TaskState::BlockedRecv { .. }
             | TaskState::BlockedNotify { .. }
-            | TaskState::BlockedWait { .. } => blocked += 1,
+            | TaskState::BlockedWait { .. }
+            | TaskState::BlockedReply { .. } => blocked += 1,
             _ => {}
         }
     }
@@ -535,23 +542,6 @@ unsafe fn finish_locked() -> ! {
         log(b"\n");
     }
     shutdown();
-}
-
-pub(crate) unsafe fn as_busy_other_hart(as_idx: usize, cur_hart: usize, cur_task: usize) -> Option<usize> {
-    for h in 0..MAX_HARTS {
-        if h == cur_hart {
-            continue;
-        }
-        let t = HART_CURRENT[h];
-        if t == NO_TASK || t == cur_task || t >= MAX_TASKS {
-            continue;
-        }
-        let task = &*task_ptr(t);
-        if task.state == TaskState::Running && task.as_idx == as_idx as u16 {
-            return Some(h);
-        }
-    }
-    None
 }
 
 unsafe fn load_bootstrap_locked(image: &[u8], arg: usize) -> usize {
@@ -651,6 +641,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
             log_dec(cur as u64);
             log(b"\n");
             (*task_ptr(cur)).kill_pending = false;
+            // Never free the address space still installed in this hart's satp.
+            switch_address_space(kernel_root());
             finish_task_locked(cur, status_killed(), FinishKind::Killed);
             if HART_CURRENT[hart] == cur {
                 HART_CURRENT[hart] = NO_TASK;
@@ -724,6 +716,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame, hart: usize) -> *mut TrapFrame
             log(b" sepc=");
             log_hex(incoming.sepc as u64);
             log(b"\n");
+            // Never free the address space still installed in this hart's satp.
+            switch_address_space(kernel_root());
             finish_task_locked(cur, status_fault(incoming.scause), FinishKind::Faulted);
             if HART_CURRENT[hart] == cur {
                 HART_CURRENT[hart] = NO_TASK;

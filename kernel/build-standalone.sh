@@ -35,7 +35,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 
 # Test payloads are built before init because init embeds their raw images.
 kernel_suite=()
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc bench_parallel migrator chaos cap_churn sched_worker init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client bench_ipc bench_parallel migrator chaos cap_churn sched_worker affinity_worker reply_fault_receiver stale_reply_probe init; do
   init_suite=()
   if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_uart_rx_suite)
@@ -53,8 +53,11 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
   if [ "$service" = init ] && [ "${AISTA_RANDOM_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_random_suite)
   fi
+  if [ "$service" = init ] && [ "${AISTA_DEADLOCK_SUITE:-0}" = 1 ]; then
+    init_suite+=(--cfg aista_deadlock_suite)
+  fi
   AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
-    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
+    "${common[@]}" ${init_suite[@]+"${init_suite[@]}"} -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
     --extern aista_abi="$out/libaista_abi.rlib" \
     --emit=dep-info="$out/user/$service.d",link -o "$out/user/$service.elf" \
@@ -63,7 +66,7 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
 done
 
 AISTA_OUT="$out" "$rustc" --crate-name aista_kernel --crate-type bin \
-  "${common[@]}" "${kernel_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
+  "${common[@]}" ${kernel_suite[@]+"${kernel_suite[@]}"} -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
   -C link-arg=--gc-sections -C link-arg=--no-relax \
   --extern aista_abi="$out/libaista_abi.rlib" --emit=dep-info="$out/kernel.d",link -o "$out/kernel/kernel.elf" "$repo/kernel/main.rs"
 echo "built: $out/kernel/kernel.elf and init/echo/probe/child/waiter/spinner images"

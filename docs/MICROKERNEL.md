@@ -42,7 +42,7 @@
 
 ## 4. 系统调用 ABI
 
-`ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。**所有接收能力句柄的参数使用 64 位带标签句柄**（低 16 位槽、上部槽 stamp；由创建/派生/接收/授权返回，或由 `CAP_RESOLVE` 显式解析当前本地槽）。裸槽只在首次安装（`stamp==1`）兼容；删除、移动或槽复用后旧标签和旧裸槽均拒绝，错误为 `ERR_BADF`。`CAP_GRANT` 的 `dst_slot`、`RECV_REPLY`/`RECV_CAPS` 的目的槽是裸槽索引，返回值/接收安装后必须使用内核返回或解析出的当前标签。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。
+`ecall`：号在 `a7`，参数 `a0…a4`，返回值写 `a0`（`isize`；负值为错）。**所有接收能力句柄的参数使用 64 位带标签句柄**（低 16 位槽、上部槽 stamp；由创建/派生/接收/授权返回，或由 `CAP_RESOLVE` 显式解析当前本地槽）。裸槽只在首次安装（`stamp==1`）兼容；删除、移动或槽复用后旧标签和旧裸槽均拒绝，错误为 `ERR_BADF`。`CAP_GRANT` 的 `dst_slot` 是裸槽索引且成功时返回该槽号（需 `CAP_RESOLVE` 取得当前标签）；`RECV_REPLY` 在指定裸槽安装并返回该槽的当前标签（槽在阻塞期间被占用时回退到首个空槽并返回实际标签）；`RECV_CAPS` 的目的槽是裸槽，安装后用 `CAP_RESOLVE` 取得标签。错误：`ERR_PERM=-1`、`ERR_NOENT=-3`、`ERR_BADF=-9`、`ERR_AGAIN=-11`、`ERR_NOMEM=-12`、`ERR_FAULT=-14`、`ERR_BUSY=-16`、`ERR_INVAL=-22`、`ERR_NOSYS=-38`。私有未授权调用返回 NOSYS/INVAL；不是每个错误组合都在每个号上穷举，G1 合同审计仍未关闭。
 
 | 号 | 名称 | 参数 (a0…a4) | 语义/结果 |
 |---:|---|---|---|
@@ -57,7 +57,7 @@
 | 10 | HARTID | — | 当前物理 hart id（0..3） |
 | 11 | CAP_DELETE | handle | 按标签删当前任务单枚 cap，root 拒绝/旧标签 BADF |
 | 12 | REVOKE | handle | 按标签递归撤销活后代，保留根 |
-| 13 | CAP_GRANT | tcb,dst_slot,src,rights | 源用标签，授权到目标裸空闲槽，成功返回目标新标签 |
+| 13 | CAP_GRANT | tcb,dst_slot,src,rights | 源用标签，授权到目标裸空闲槽，成功返回该目标裸槽号（需 CAP_RESOLVE 取得当前标签） |
 | 14 | AS_CREATE | auth | 新 AS cap（MAP\|UNMAP\|PROTECT） |
 | 15 | FRAME_ALLOC | auth | 分配清零帧，返回 R\|W\|X\|DONATE 等 frame cap |
 | 16 | FRAME_WRITE | frame,ptr,len,off | frame 用标签；校验用户源后写帧，不改映射，长度/偏移不跨页 |
@@ -76,7 +76,7 @@
 | 29 | NOTIFY_WAIT_MASK | notif,out,mask,flags | flags=0 阻塞/1 轮询，按 mask 消费 |
 | 30 | NOTIFY_POLL | notif,out,mask,unused | mask 轮询；非零 a3 应拒绝 |
 | 31 | CALL | ep,send_ptr,recv_ptr | ep 用标签；发 32B 阻塞调用，一次性 Reply 到达后用户结果写回 |
-| 32 | RECV_REPLY | ep,out,slot | 收调用消息并在指定空槽安装 Reply；错误不吞调用 |
+| 32 | RECV_REPLY | ep,out,slot | 收调用消息并在指定空槽安装 Reply 并返回该槽标签（阻塞期间槽被外部占用时回退到首个空槽并返回实际标签）；错误不吞调用 |
 | 33 | REPLY | reply,ptr | reply 用标签；校验用户请求，至多一次回复；旧/伪造/已取消失败且不重复回复 |
 | 34 | CAP_SEND | ep,msg,handles,count | ep 用标签；旧接口，handles 为 u16 裸槽且仅 stamp==1 可移动；原子随 32B 消息发送 |
 | 35 | RECV_CAPS | ep,msg,slots,slot_count | ep 用标签；slots 为裸目的槽，数量须等于消息携带数；成功返回安装数并重新生成当前标签；失败整体回滚 |
@@ -90,8 +90,9 @@
 | 43 | SCHED_POLICY | auth,mode | 需携带 `RIGHT_ALLOC_TASK` 的 authority；mode=0 轮转（默认）/1 固定优先级（每 hart 在就绪任务中取最高 priority，平手轮转），其他值 INVAL |
 | 44 | TASK_PRIORITY | tcb,priority | tcb 用当前标签且需 TCTL；priority 0..=7，范围外 INVAL，Dead/空槽 BADF；轮转策略忽略该值，固定优先级策略在下一次选中时生效 |
 | 45 | ACCOUNTING | — | 只读固定池快照；五个参数必须全零否则 INVAL；返回小端打包字节：tasks,endpoints,notifications,address_spaces,frames,arena_pages,0,0（不是可分配配额，也不证明全部内存来自同一分配器） |
+| 46 | TASK_AFFINITY | tcb,mask | tcb 用当前标签且需 TCTL；mask 必须非零、只含已知 hart 位且是当前在线 hart 的子集，否则 INVAL；Dead/空槽 BADF；下一次被调度器选中时生效 |
 
-编号 6 及 46 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..45 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
+编号 6 及 47 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..46 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
 
 ### 4.1 负返回值约定（机器核对）
 
@@ -111,7 +112,7 @@
 
 ## 5. 调度、中断与当前验证边界
 
-- 每 hart 在定时器（约 10 ms QEMU 时间片）/软件 IPI/外部中断/同步 syscall 返回路径持全局锁更新 TCB 与选择 Ready 任务；切 AS 写 `satp` 并本地 `sfence.vma`。无亲和性、优先级、用户调度策略或可替换调度器。
+- 每 hart 在定时器（约 10 ms QEMU 时间片）/软件 IPI/外部中断/同步 syscall 返回路径持全局锁更新 TCB 与选择 Ready 任务；切 AS 写 `satp` 并本地 `sfence.vma`。每任务持有亲和性位图（默认全部在线 hart，可经 46 号调用收窄）；优先级与可切换策略见下文，仍无用户可下载策略或可替换调度器。
 - 外部中断：S-mode 读 PLIC claim，按 IRQ 绑定的通知发位；绑定/解绑/确认和 U-mode MMIO 分发由 cap 强制。真实 16550 UART 发送、PLIC 中断发送、socket RX 唤醒及驱动死亡重启已在 QEMU `-smp 1/2/4` 实跑；仍只一个设备，无 DMA/IOMMU/通用驱动框架或 E3。
 - 服务：SDK 的 Cap/RPC/一次性 Reply/通知/Frame/AS/typed KV/Audit；固定 8 项 KV 服务在每次请求前调用独立审计服务，普通客户端与服务间的在途死亡返回 NoEntry，经控制端点接收新实例降权能力；共享帧客户端/服务各自映射同一帧做零拷贝原地校验。没有通用服务监督、版本 ABI 冻结或生产加固。
 - 验证：普通 smoke 1/2/4、四核 8 次 stress、UART RX、opt-in fault suite、IPC 基线；详见实施日志与 `docs/evidence/`。G1 强制迁移/全路径故障注入、G6 一致收益优化与 E3、G7 最终干净复跑均未完成；本设计与 ABI 不得被宣传为 v1.0 已验收。
@@ -128,6 +129,14 @@
 的唤醒通知被调度、低权重任务尚未运行且之后仍能完成，最后恢复模式 0。该测试是 QEMU
 E2 策略机制证据，不是实时性/优先级反转或全负载调度公平性证明；用户态可下载策略者
 和内核态独立策略模块尚未实现。
+
+`SYS_TASK_AFFINITY=46` 用 TCTL 能力把存活 TCB 绑定到非零的在线 hart 位图；
+`mask` 含未知位或离线 hart 位时拒绝为 `ERR_INVAL`，Dead/空槽返回 `ERR_BADF`。
+每次 `pick_ready_locked` 只考虑在当前 hart 位被置位的 Ready 任务，因此该掩码
+与 RoundRobin/FixedPriority 两种策略都正交：它约束在哪里运行，不改变优先级或
+权限。掩码在下一次选中时生效；已在被排除 hart 上运行的任务保持到让出/阻塞/
+被抢占为止。任务槽复用与引导 TCB 都会恢复为全部 hart；内核不提供动态在线/离线
+切换，故非空且仅在线的掩码保证任务至少有一个可运行 hart，不构成死锁。
 
 ## 只读观察系统调用的无锁快路径
 
