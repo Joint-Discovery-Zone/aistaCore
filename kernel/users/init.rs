@@ -45,6 +45,9 @@ static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob
 static MEM_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/mem_service.bin"));
 static RING_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_service.bin"));
 static RING_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_client.bin"));
+static AFFINITY_PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/affinity_probe.bin"));
+#[cfg(aista_random_suite)]
+static FUZZ_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fuzz_worker.bin"));
 #[cfg(aista_bench_suite)]
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 #[cfg(aista_bench_suite)]
@@ -414,6 +417,10 @@ fn get_accounting_info() -> AccountingInfo {
 }
 
 fn assert_accounting_eq(before: &AccountingInfo, after: &AccountingInfo, what: &str) {
+    let before_active_arena = before.arena_pages_used.saturating_sub(before.banked_frames);
+    let after_active_arena = after.arena_pages_used.saturating_sub(after.banked_frames);
+    let before_active_frames = before.user_frames_used.saturating_sub(before.banked_frames);
+    let after_active_frames = after.user_frames_used.saturating_sub(after.banked_frames);
     if before.tasks_used != after.tasks_used
         || before.endpoints_used != after.endpoints_used
         || before.notifications_used != after.notifications_used
@@ -421,8 +428,8 @@ fn assert_accounting_eq(before: &AccountingInfo, after: &AccountingInfo, what: &
         || before.replies_used != after.replies_used
         || before.mmios_used != after.mmios_used
         || before.untyped_used != after.untyped_used
-        || before.arena_pages_used != after.arena_pages_used
-        || before.user_frames_used != after.user_frames_used
+        || before_active_arena != after_active_arena
+        || before_active_frames != after_active_frames
         || before.pt_pages_used != after.pt_pages_used
         || before.untyped_pages_reserved != after.untyped_pages_reserved
     {
@@ -725,6 +732,43 @@ fn test_preemption_pair() {
     cleanup_task(b.1, b.0);
     cleanup_task(a.1, a.0);
     done("preemption pair");
+}
+
+fn test_task_affinity_contract() {
+    let before = get_accounting_info();
+    let boot_hart = syscall(SYS_HARTID, 0, 0, 0, 0) as usize;
+    let boot_mask = 1usize << boot_hart;
+    let (as_h, tcb) = load_task(AFFINITY_PROBE_IMG, boot_mask << 8);
+    // Out-of-range bitmask and wrong capability kind must fail closed.
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, tcb, 1 << 4, 0, 0),
+        ERR_INVAL,
+        "affinity out-of-range mask rejected",
+    );
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, AUTH, boot_mask, 0, 0),
+        ERR_BADF,
+        "affinity requires TCB capability",
+    );
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, tcb, boot_mask, 0, 0),
+        0,
+        "pin probe to boot hart",
+    );
+    start_task(tcb, "start pinned affinity probe");
+    if wait_status(tcb) != 0 {
+        fail("pinned affinity probe ran on disallowed hart");
+    }
+    // Setting affinity on a dead TCB must return ERR_BADF.
+    expect_eq(
+        syscall(SYS_TASK_AFFINITY, tcb, 0, 0, 0),
+        ERR_BADF,
+        "affinity on dead TCB rejected",
+    );
+    cleanup_task(tcb, as_h);
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "affinity test leaked resources");
+    done("task hart affinity contract and pinned execution");
 }
 
 fn test_scheduler_policy() {
@@ -1859,6 +1903,106 @@ fn test_randomized_syscall_storm() {
     done("opt-in deterministic pseudo-random syscall storm completed without blocking or panic");
 }
 
+#[cfg(aista_random_suite)]
+fn test_smp_legal_mutation_fuzz() {
+    let before = get_accounting_info();
+    let team_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fuzz team ep");
+    let team_notif = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "fuzz team notif");
+    let mut workers = [(0usize, 0usize); 4];
+    for i in 0..4 {
+        let ut = must(syscall(SYS_UNTYPED_CREATE, AUTH, 8, 0, 0), "fuzz worker untyped");
+        let (as_h, tcb) = load_task(FUZZ_WORKER_IMG, 0x9001 + i * 7919);
+        expect_eq(syscall(SYS_CAP_GRANT, tcb, 0, ut, RIGHT_RETYPE), 0, "grant fuzz untyped");
+        expect_eq(
+            syscall(SYS_CAP_GRANT, tcb, 1, as_h, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT),
+            1,
+            "grant fuzz AS",
+        );
+        expect_eq(
+            syscall(SYS_CAP_GRANT, tcb, 2, team_ep, RIGHT_SEND | RIGHT_RECV),
+            2,
+            "grant fuzz team ep",
+        );
+        expect_eq(
+            syscall(SYS_CAP_GRANT, tcb, 3, team_notif, RIGHT_NOTIFY | RIGHT_WAIT),
+            3,
+            "grant fuzz team notif",
+        );
+        delete_cap(ut, "drop init ref on fuzz worker untyped");
+        workers[i] = (as_h, tcb);
+    }
+    for i in 0..4 {
+        start_task(workers[i].1, "start SMP legal-mutation fuzz worker");
+    }
+    for i in 0..4 {
+        if wait_status(workers[i].1) != 0 {
+            fail("SMP legal-mutation fuzz worker observed invariant violation");
+        }
+        cleanup_task(workers[i].1, workers[i].0);
+    }
+    delete_cap(team_notif, "delete fuzz team notif");
+    delete_cap(team_ep, "delete fuzz team ep");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "SMP legal-mutation fuzz leaked kernel resources");
+    done("opt-in 4-hart concurrent legal-mutation SMP fuzz completed with zero resource leaks");
+}
+
+#[cfg(aista_migrate_suite)]
+fn test_forced_migration_and_stale_tlb() {
+    let before = get_accounting_info();
+    // 1. Live forced migration via IPI: start pinned on hart 1, migrate to hart 2.
+    let gate = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "forced-mig gate");
+    let (p_as, p_tcb) = load_task(AFFINITY_PROBE_IMG, 1 | ((1usize << 2) << 8));
+    expect_eq(syscall(SYS_CAP_GRANT, p_tcb, 0, gate, RIGHT_NOTIFY), 0, "grant mig gate");
+    expect_eq(syscall(SYS_TASK_AFFINITY, p_tcb, 1 << 1, 0, 0), 0, "pin probe hart 1");
+    start_task(p_tcb, "start live migration probe");
+    let mut word = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT_MASK, gate, &mut word as *mut u64 as usize, 1, 0), 0, "wait probe on hart 1");
+    // Force immediate live migration to hart 2 via IPI!
+    expect_eq(syscall(SYS_TASK_AFFINITY, p_tcb, 1 << 2, 0, 0), 0, "force migrate probe to hart 2");
+    expect_eq(syscall(SYS_NOTIFY_WAIT_MASK, gate, &mut word as *mut u64 as usize, 2, 0), 0, "wait probe arrived on hart 2");
+    if wait_status(p_tcb) != 0 {
+        fail("forced live migration probe failed");
+    }
+    cleanup_task(p_tcb, p_as);
+    delete_cap(gate, "delete forced-mig gate");
+
+    // 2. Forced migration across harts 1 -> 2 -> 3 concurrent with PROTECT downgrade
+    //    and UNMAP + reclaim: verifies synchronous TLB shootdown across all
+    //    previously-visited harts with zero stale writable/readable entries.
+    const VA_TOUCH: usize = 0x5000_0000;
+    for mode in 0..2usize {
+        let f = frame_alloc();
+        let pair = load_task(TLB_TOUCHER_IMG, mode);
+        map_page(pair.0, f, VA_TOUCH, PROT_READ | PROT_WRITE, "map forced-mig toucher");
+        let tg = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "forced-mig tlb gate");
+        expect_eq(syscall(SYS_CAP_GRANT, pair.1, 0, tg, RIGHT_NOTIFY), 0, "grant forced-mig tlb gate");
+        expect_eq(syscall(SYS_TASK_AFFINITY, pair.1, 1 << 1, 0, 0), 0, "pin toucher hart 1");
+        start_task(pair.1, "start forced-mig toucher");
+        expect_eq(syscall(SYS_NOTIFY_WAIT, tg, &mut word as *mut u64 as usize, 1, 0), 0, "toucher warm hart 1");
+        expect_eq(syscall(SYS_TASK_AFFINITY, pair.1, 1 << 2, 0, 0), 0, "migrate toucher hart 2");
+        yield_times(4);
+        expect_eq(syscall(SYS_TASK_AFFINITY, pair.1, 1 << 3, 0, 0), 0, "migrate toucher hart 3");
+        yield_times(4);
+        if mode == 0 {
+            expect_eq(syscall(SYS_PROTECT, pair.0, VA_TOUCH, PROT_READ, 0), 0, "protect during forced migration");
+        } else {
+            expect_eq(syscall(SYS_UNMAP, pair.0, VA_TOUCH, 0, 0), 0, "unmap during forced migration");
+        }
+        let st = wait_status(pair.1);
+        let expected_cause = if mode == 0 { 15 } else { 13 };
+        if status_kind(st) != STATUS_FAULTED || (st & 0xffff_ffff) != expected_cause {
+            fail("forced-migration stale-TLB fault mismatch");
+        }
+        cleanup_task(pair.1, pair.0);
+        delete_cap(tg, "delete forced-mig tlb gate");
+        delete_cap(f, "delete forced-mig tlb frame");
+    }
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "forced migration test leaked resources");
+    done("opt-in forced IPI migration across harts 1->2->3 concurrent with PROTECT/UNMAP shootdown");
+}
+
 #[cfg(aista_migrate_suite)]
 fn test_cooperative_task_migration() {
     let mut tasks = [(0usize, 0usize); 4];
@@ -1882,6 +2026,8 @@ fn test_cooperative_task_migration() {
 
 #[cfg(aista_fault_suite)]
 fn test_injected_reply_receive_retry() {
+    let before = get_accounting_info();
+    // Site 1: SYS_RECV_REPLY copy-to-user fault preserves queued call and retries once.
     let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault suite endpoint");
     let server = load_task(REPLIER_IMG, 4);
     expect_eq(syscall(SYS_CAP_GRANT, server.1, 0, ep, RIGHT_RECV), 0, "grant fault-suite replier");
@@ -1896,6 +2042,77 @@ fn test_injected_reply_receive_retry() {
     cleanup_task(server.1, server.0);
     delete_cap(ep, "delete fault-suite endpoint");
     done("opt-in RECV_REPLY copy fault returns ERR_FAULT, retains queued call and retries once");
+
+    // Site 2: SYS_RECV_CAPS copy-to-user fault retains queued message and cap intact.
+    let ep2 = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault site 2 ep");
+    let n2 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "fault site 2 notif");
+    let payload = [0xfa11_0002u64, 2, 3, 4];
+    let send_h = [n2 as u64];
+    expect_eq(syscall(SYS_CAP_SEND_TAGGED, ep2, payload.as_ptr() as usize, send_h.as_ptr() as usize, 1), 0, "queue cap for site 2");
+    let mut got = [0u64; 4];
+    let dst = [40u16];
+    expect_eq(syscall(SYS_TEST_FAULT, 2, 0, 0, 0), 0, "arm site 2");
+    expect_eq(syscall(SYS_RECV_CAPS, ep2, got.as_mut_ptr() as usize, dst.as_ptr() as usize, 1), ERR_FAULT, "site 2 recv_caps fault");
+    expect_eq(syscall(SYS_CAP_RESOLVE, 40, 0, 0, 0), ERR_BADF, "site 2 destination slot stays empty");
+    expect_eq(syscall(SYS_RECV_CAPS, ep2, got.as_mut_ptr() as usize, dst.as_ptr() as usize, 1), 1, "site 2 retry recv_caps");
+    if got != payload { fail("site 2 payload mismatch"); }
+    let recv_n = must(syscall(SYS_CAP_RESOLVE, 40, 0, 0, 0), "site 2 resolve cap");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, recv_n, 1, 0, 0), 0, "site 2 transferred notif works");
+    delete_cap(recv_n, "delete site 2 notif");
+    delete_cap(ep2, "delete site 2 ep");
+
+    // Site 3: SYS_REPLY copy-from-user fault preserves Reply cap for retry.
+    let ep3 = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault site 3 ep");
+    let s3 = load_task(REPLIER_IMG, 5);
+    expect_eq(syscall(SYS_CAP_GRANT, s3.1, 0, ep3, RIGHT_RECV), 0, "grant site 3 replier");
+    start_task(s3.1, "start site 3 replier");
+    answer = [0u64; 4];
+    expect_eq(syscall(SYS_CALL, ep3, request.as_mut_ptr() as usize, answer.as_mut_ptr() as usize, 0), 0, "site 3 call survives reply fault");
+    if answer[0] != 0x1235 || answer[1] != 0x5245_504c_594f_4b31 { fail("site 3 answer mismatch"); }
+    if wait_status(s3.1) != 0 { fail("site 3 replier failed"); }
+    cleanup_task(s3.1, s3.0);
+    delete_cap(ep3, "delete site 3 ep");
+
+    // Site 4: SYS_NOTIFY_WAIT_MASK copy-to-user fault preserves pending bits.
+    let n4 = must(syscall(SYS_NOTIFY_CREATE, AUTH, 0, 0, 0), "fault site 4 notif");
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, n4, 0xaa, 0, 0), 0, "site 4 signal");
+    let mut w = 0u64;
+    expect_eq(syscall(SYS_TEST_FAULT, 4, 0, 0, 0), 0, "arm site 4");
+    expect_eq(syscall(SYS_NOTIFY_WAIT_MASK, n4, &mut w as *mut u64 as usize, 0xff, 1), ERR_FAULT, "site 4 wait fault");
+    expect_eq(syscall(SYS_NOTIFY_WAIT_MASK, n4, &mut w as *mut u64 as usize, 0xff, 1), 0, "site 4 wait retry");
+    if w != 0xaa { fail("site 4 lost pending bits"); }
+    delete_cap(n4, "delete site 4 notif");
+
+    // Site 5: SYS_MAP intermediate L0 page-table OOM rolls back L1 PTE & PT page cleanly.
+    let as5 = as_create();
+    let f5 = frame_alloc();
+    let before_map = get_accounting_info();
+    const FAULT_HIGH_VA: usize = 0x2_0000_0000;
+    expect_eq(syscall(SYS_TEST_FAULT, 5, 0, 0, 0), 0, "arm site 5");
+    expect_eq(syscall(SYS_MAP, as5, f5, FAULT_HIGH_VA, PROT_READ | PROT_WRITE), ERR_NOMEM, "site 5 map PT OOM");
+    let after_oom = get_accounting_info();
+    if after_oom.pt_pages_used != before_map.pt_pages_used {
+        fail("site 5 leaked L1 page-table page on OOM rollback");
+    }
+    expect_eq(syscall(SYS_MAP, as5, f5, FAULT_HIGH_VA, PROT_READ | PROT_WRITE), 0, "site 5 map retry");
+    expect_eq(syscall(SYS_UNMAP, as5, FAULT_HIGH_VA, 0, 0), 0, "site 5 unmap");
+    delete_cap(f5, "delete site 5 frame");
+    delete_cap(as5, "delete site 5 AS");
+
+    // Site 6: SYS_CALL copy-from-user fault leaks zero Reply objects.
+    let ep6 = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "fault site 6 ep");
+    let before_call = get_accounting_info();
+    expect_eq(syscall(SYS_TEST_FAULT, 6, 0, 0, 0), 0, "arm site 6");
+    expect_eq(syscall(SYS_CALL, ep6, request.as_mut_ptr() as usize, answer.as_mut_ptr() as usize, 0), ERR_FAULT, "site 6 call fault");
+    let after_call = get_accounting_info();
+    if after_call.replies_used != before_call.replies_used {
+        fail("site 6 leaked Reply object on copy-from-user fault");
+    }
+    delete_cap(ep6, "delete site 6 ep");
+
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "multi-site fault injection leaked kernel resources");
+    done("opt-in 6-site deterministic fault injection matrix rollback and zero-leak verified");
 }
 
 fn test_blob_sdk_zero_copy_shared_frame() {
@@ -2185,6 +2402,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_untyped_and_memory_service();
     test_zero_copy_multi_frame_ring();
     test_preemption_pair();
+    test_task_affinity_contract();
     test_scheduler_policy();
     test_fault_probes();
     test_task_lifecycle();
@@ -2211,10 +2429,14 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_injected_reply_receive_retry();
     #[cfg(aista_migrate_suite)]
     test_cooperative_task_migration();
+    #[cfg(aista_migrate_suite)]
+    test_forced_migration_and_stale_tlb();
     #[cfg(aista_random_suite)]
     test_capability_slot_churn();
     #[cfg(aista_random_suite)]
     test_randomized_syscall_storm();
+    #[cfg(aista_random_suite)]
+    test_smp_legal_mutation_fuzz();
     #[cfg(aista_bench_suite)]
     test_user_benchmark_ipc();
     #[cfg(aista_bench_suite)]

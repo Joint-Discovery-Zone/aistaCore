@@ -341,6 +341,12 @@ pub fn yield_now() -> Result<()> {
     result(raw(SYS_YIELD, 0, 0, 0, 0))
 }
 
+/// Pin or unpin a live TCB (`tcb_cap` with RIGHT_TCTL) to a physical hart
+/// bitmask (`0` = any online hart). Forces immediate IPI migration if needed.
+pub fn set_task_affinity(tcb: &Cap, hart_mask: usize) -> Result<()> {
+    result(raw(SYS_TASK_AFFINITY, tcb.raw, hart_mask, 0, 0))
+}
+
 /// Client half of a synchronous one-shot RPC endpoint.
 pub struct Client {
     sender: Sender,

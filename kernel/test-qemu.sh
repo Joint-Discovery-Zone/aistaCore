@@ -52,6 +52,7 @@ for harts in $smp_list; do
     "aista: ring-zero-copy-32k-ok" \
     "init: multi-frame 32 KiB lock-free zero-copy shared ring across independent AS passed" \
     "init: preemption pair passed" \
+    "init: task hart affinity contract and pinned execution passed" \
     "aista: fault task=1 cause=13 stval=0x80200000" \
     "aista: fault task=2 cause=15 stval=0x40000000" \
     "init: fault isolation and zombie status passed" \
@@ -85,7 +86,7 @@ for harts in $smp_list; do
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "AISTA_DONE exited=638 faulted=5 killed=9 bad=4 harts_used="
+    "AISTA_DONE exited=639 faulted=5 killed=9 bad=4 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -102,7 +103,7 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=638 faulted=5 killed=9 bad=4 harts_used="
+  prefix="AISTA_DONE exited=639 faulted=5 killed=9 bad=4 harts_used="
   case "$done_line" in
     "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;

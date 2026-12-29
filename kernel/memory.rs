@@ -386,6 +386,11 @@ fn map_user_inner(root: usize, va: usize, pa: usize, flags: u64, io: bool) -> Re
     for (level, idx) in [vpn2, vpn1].into_iter().enumerate() {
         let pte = read_pte(table, idx);
         if pte & PTE_V == 0 {
+            #[cfg(aista_fault_suite)]
+            if level == 1 && crate::objects::take_injected_fault(5) {
+                rollback(created);
+                return Err(ERR_NOMEM);
+            }
             let Some(child_ppn) = alloc_pt_page() else {
                 rollback(created);
                 return Err(ERR_NOMEM);

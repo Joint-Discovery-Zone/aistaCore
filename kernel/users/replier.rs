@@ -82,6 +82,16 @@ pub extern "C" fn service_main(arg: usize) -> ! {
     if syscall(SYS_REPLY, 63, answer.as_ptr() as usize, 0, 0) != ERR_BADF {
         exit(4);
     }
+    if arg == 5 {
+        // Opt-in fault suite site 3: inject copy-from-user fault on SYS_REPLY.
+        // The Reply capability must remain valid so the subsequent retry succeeds.
+        if syscall(SYS_TEST_FAULT, 3, 0, 0, 0) != 0 {
+            exit(15);
+        }
+        if syscall(SYS_REPLY, reply, answer.as_ptr() as usize, 0, 0) != ERR_FAULT {
+            exit(16);
+        }
+    }
     if syscall(SYS_REPLY, reply, answer.as_ptr() as usize, 0, 0) != 0 {
         exit(5);
     }

@@ -116,6 +116,11 @@ pub(crate) unsafe fn fast_sys_notify_wait(
     NOTIFY_LOCKS[n].acquire(hart);
     let word = (*notification_ptr(n)).word & mask;
     if word != 0 {
+        #[cfg(aista_fault_suite)]
+        if take_injected_fault(4) {
+            NOTIFY_LOCKS[n].release();
+            return FastResult::Return(ERR_FAULT);
+        }
         let data = word.to_ne_bytes();
         if copy_to_user(root, ptr, &data).is_err() {
             NOTIFY_LOCKS[n].release();
@@ -317,6 +322,10 @@ pub(crate) unsafe fn sys_notify_wait(
     let n = cap.idx as usize;
     let word = (*notification_ptr(n)).word & mask;
     if word != 0 {
+        #[cfg(aista_fault_suite)]
+        if take_injected_fault(4) {
+            return ERR_FAULT;
+        }
         let data = word.to_ne_bytes();
         if copy_to_user(root, ptr, &data).is_err() {
             return ERR_FAULT;

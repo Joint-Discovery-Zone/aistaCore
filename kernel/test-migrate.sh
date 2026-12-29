@@ -19,6 +19,7 @@ for harts in $smp_list; do
   if [ "$rc" -ne 0 ]; then echo "FAIL: migrate suite QEMU -smp $harts rc=$rc" >&2; exit 1; fi
   for needle in \
     "init: opt-in cooperative tasks observed running on all four physical harts passed" \
+    "init: opt-in forced IPI migration across harts 1->2->3 concurrent with PROTECT/UNMAP shootdown passed" \
     "init: all checks passed" \
     "AISTA_DONE "; do
     if ! grep -aqF "$needle" "$log"; then echo "FAIL: missing migration serial marker for -smp $harts: $needle" >&2; exit 1; fi

@@ -141,6 +141,10 @@ pub const SYS_UNTYPED_RETYPE: usize = 47;
 /// Copy full structured kernel memory & object accounting (`AccountingInfo`,
 /// 128 bytes) into verified user buffer `a0` with exact length `a1`.
 pub const SYS_ACCOUNTING_INFO: usize = 48;
+/// Set allowed physical hart bitmask for a live TCB (`a0` with RIGHT_TCTL).
+/// `a1 == 0` allows any online hart; nonzero masks must intersect online harts
+/// and trigger an IPI forced migration if the task is running on another hart.
+pub const SYS_TASK_AFFINITY: usize = 49;
 
 /// Structured full-kernel resource and memory accounting returned by
 /// `SYS_ACCOUNTING_INFO`. Covers every object pool, page table, user frame,

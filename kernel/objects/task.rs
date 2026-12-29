@@ -401,3 +401,41 @@ pub(crate) unsafe fn sys_task_priority(cur: usize, handle: usize, priority: usiz
     t.priority = priority as u8;
     0
 }
+
+pub(crate) unsafe fn sys_task_affinity(cur: usize, handle: usize, mask: usize) -> isize {
+    let cap = match lookup_rights(cur, handle, KIND_TASK, RIGHT_TCTL as u32) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let all_valid = (1usize << arch::MAX_HARTS) - 1;
+    let online = crate::ONLINE_MASK.load(Ordering::Acquire);
+    if mask != 0 && ((mask & !all_valid) != 0 || (mask & online) == 0) {
+        return ERR_INVAL;
+    }
+    let target = cap.idx as usize;
+    let t = &mut *task_ptr(target);
+    if matches!(t.state, TaskState::Unused | TaskState::Dead) {
+        return ERR_BADF;
+    }
+    t.affinity = mask as u8;
+    let cur_hart = arch::current_hart();
+    crate::sched_refresh_affinity(target, cur_hart);
+
+    // If the target task is currently Running on a now-disallowed hart, force
+    // immediate migration (self -> mark Ready to reschedule; remote -> send IPI).
+    if t.state == TaskState::Running && mask != 0 {
+        if target == cur {
+            if !crate::task_allowed_on_hart(t.affinity, cur_hart) {
+                crate::sched_mark_ready(cur, cur_hart);
+            }
+        } else {
+            for h in 0..arch::MAX_HARTS {
+                if crate::HART_CURRENT[h] == target && !crate::task_allowed_on_hart(t.affinity, h) {
+                    arch::send_ipi(h);
+                    break;
+                }
+            }
+        }
+    }
+    0
+}

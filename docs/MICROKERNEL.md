@@ -93,6 +93,7 @@
 | 46 | UNTYPED_CREATE | auth,pages | 需携带 `RIGHT_ALLOC_UNTYPED` 的 authority；划拨 `1..=64` 连续物理页创建 `KIND_UNTYPED` 能力（`RIGHT_RETYPE\|RIGHT_DONATE`） |
 | 47 | UNTYPED_RETYPE | untyped,obj_kind,param | 从 `untyped`（需 `RIGHT_RETYPE`）原子重类型为 `OBJ_FRAME`/`OBJ_UNTYPED`/`OBJ_AS`/`OBJ_ENDPOINT`/`OBJ_NOTIFICATION`，失败全回滚；销毁释放全部剩余页与 slab |
 | 48 | ACCOUNTING_INFO | out,len | 校验用户缓冲（`len == 128`）后写入完整 `AccountingInfo`（版本、全部对象池、页表页、用户帧、捐赠池、Untyped 预留页及静态栈/对象池字节数） |
+| 49 | TASK_AFFINITY | tcb,hart_mask | tcb 用当前标签且需 TCTL；`hart_mask=0` 表示任意在线 hart，非零掩码须与在线 hart 有交集否则 INVAL；目标运行在被禁核时发 IPI 强制迁移 |
 
 编号 6 及 46 以上未使用（测试专用 40 在普通构建返回 NOSYS）。`MAX_MSG_CAPS=2`、`MSG_DEPTH=2`、消息 32B，Reply 一次性且不可转发；能力随消息移动而非复制，失败保持全有或全无。发送到阻塞接收者、队列满时发送阻塞、接收者故障等路径的具体状态清理见 `objects.rs` 与实施日志；本表与 `kernel/abi.rs` 的 1..45 号常量、`objects.rs` dispatch 已对齐；它仍不是每个调用×每种失败组合的穷举错误矩阵，G7 未签收。
 

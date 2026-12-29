@@ -161,6 +161,10 @@ pub(crate) unsafe fn fast_sys_call(
     if !user_range_ok(root, recv_ptr, MESSAGE_SIZE, true) {
         return FastResult::Return(ERR_FAULT);
     }
+    #[cfg(aista_fault_suite)]
+    if take_injected_fault(6) {
+        return FastResult::Return(ERR_FAULT);
+    }
     let mut msg = EMPTY_MSG;
     if copy_from_user(root, send_ptr, &mut msg.bytes).is_err() {
         return FastResult::Return(ERR_FAULT);
@@ -366,6 +370,10 @@ pub(crate) unsafe fn fast_sys_reply(
     let Some(root) = task_root(cur) else {
         return FastResult::Return(ERR_FAULT);
     };
+    #[cfg(aista_fault_suite)]
+    if take_injected_fault(3) {
+        return FastResult::Return(ERR_FAULT);
+    }
     let mut msg = EMPTY_MSG;
     if copy_from_user(root, ptr, &mut msg.bytes).is_err() {
         return FastResult::Return(ERR_FAULT);
@@ -781,6 +789,10 @@ pub(crate) unsafe fn sys_recv_caps(
                 return ERR_INVAL;
             }
         }
+    }
+    #[cfg(aista_fault_suite)]
+    if take_injected_fault(2) {
+        return ERR_FAULT;
     }
     if copy_to_user(root, msg_ptr, &msg.bytes).is_err() {
         return ERR_FAULT;

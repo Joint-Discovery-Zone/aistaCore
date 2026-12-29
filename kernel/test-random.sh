@@ -20,6 +20,7 @@ for harts in $smp_list; do
   for needle in \
     "init: opt-in deterministic pseudo-random syscall storm completed without blocking or panic passed" \
     "init: opt-in two tasks churned 1024 create/delete/reuse cycles each rejecting stale tagged and legacy handles passed" \
+    "init: opt-in 4-hart concurrent legal-mutation SMP fuzz completed with zero resource leaks passed" \
     "init: all checks passed" \
     "AISTA_DONE "; do
     if ! grep -aqF "$needle" "$log"; then echo "FAIL: missing random-suite serial marker for -smp $harts: $needle" >&2; exit 1; fi
