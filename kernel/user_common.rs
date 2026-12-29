@@ -1,6 +1,7 @@
 //! Common user-mode startup and syscall gateway.
 //! Included as a module by each user image. The kernel sets sp and a0 before
 //! `sret`; this image never links libstd, libc, or kernel symbols.
+#![allow(dead_code)]
 use core::arch::{asm, global_asm};
 use aista_abi::*;
 

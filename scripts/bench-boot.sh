@@ -15,8 +15,8 @@ for i in $(seq 1 "$runs"); do
   log="$out/bench-boot-$i.log"
   start=$(date +%s%N)
   timeout 20 "$qemu" -machine virt -bios default -m 128M -smp 1 \
-    -display none -serial "file:$log" -monitor none \
-    -kernel "$out/kernel/kernel.elf"
+    -display none -serial "file:$(aista_native_path "$log")" -monitor none \
+    -kernel "$(aista_native_path "$out/kernel/kernel.elf")"
   end=$(date +%s%N)
   grep -Fq 'exit task=0 code=0' "$log" || { echo "FAIL: boot run $i did not pass init" >&2; exit 1; }
   grep -Fq 'AISTA_DONE' "$log" || { echo "FAIL: boot run $i missing AISTA_DONE" >&2; exit 1; }

@@ -22,13 +22,23 @@ def main():
     received = bytearray()
     error = None
     with tempfile.TemporaryDirectory(prefix="aista-rx-") as temp:
-        serial_path = os.path.join(temp, "serial.sock")
+        use_tcp = (os.name == "nt") or not hasattr(socket, "AF_UNIX")
+        if use_tcp:
+            # Find a free loopback TCP port for Windows QEMU serial chardev.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            chardev = f"socket,id=uart0,host=127.0.0.1,port={port},server=on,wait=off"
+        else:
+            serial_path = os.path.join(temp, "serial.sock")
+            chardev = f"socket,id=uart0,path={serial_path},server=on,wait=off"
         qemu = subprocess.Popen(
             [
                 os.environ.get("QEMU", "qemu-system-riscv64"),
                 "-machine", "virt", "-bios", "default", "-m", "128M",
                 "-smp", args.smp, "-display", "none", "-monitor", "none",
-                "-chardev", f"socket,id=uart0,path={serial_path},server=on,wait=off",
+                "-chardev", chardev,
                 "-serial", "chardev:uart0", "-kernel", args.kernel,
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -38,7 +48,17 @@ def main():
             while time.monotonic() < deadline:
                 if qemu.poll() is not None:
                     raise RuntimeError(f"QEMU exited before the RX test ({qemu.returncode})")
-                if os.path.exists(serial_path):
+                if use_tcp:
+                    try:
+                        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        sock.settimeout(0.2)
+                        sock.connect(("127.0.0.1", port))
+                        break
+                    except OSError:
+                        if sock is not None:
+                            sock.close()
+                        sock = None
+                elif os.path.exists(serial_path):
                     try:
                         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                         sock.settimeout(0.2)
@@ -60,6 +80,8 @@ def main():
                     received.extend(chunk)
                 except socket.timeout:
                     pass
+                except ConnectionResetError:
+                    break
                 if not sent and b"aista: uart-rx-ready\n" in received:
                     # Let the driver finish its readiness write and enter wait.
                     time.sleep(0.2)

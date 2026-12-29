@@ -9,7 +9,7 @@ smp_list="${QEMU_SMP_LIST:-1 2 4}"
 AISTA_UART_RX_SUITE=1 bash "$repo/kernel/build-standalone.sh"
 for harts in $smp_list; do
   log="$out/qemu-uart-rx-smp${harts}.log"
-  python3 "$repo/kernel/test-uart-rx.py" --kernel "$out/kernel/kernel.elf" \
-    --smp "$harts" --log "$log" --timeout "$timeout_s"
+  "${PYTHON:-python3}" "$(aista_native_path "$repo/kernel/test-uart-rx.py")" --kernel "$(aista_native_path "$out/kernel/kernel.elf")" \
+    --smp "$harts" --log "$(aista_native_path "$log")" --timeout "$timeout_s"
 done
 echo "UART_RX_SUITE_OK harts=[$smp_list]"

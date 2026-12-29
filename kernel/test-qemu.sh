@@ -3,6 +3,7 @@
 # assert the observable single-core and multi-hart contract.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/aista-env.sh"
 out="${AISTA_BUILD_DIR:-$repo/target/qemu}"
 qemu="${QEMU:-qemu-system-riscv64}"
 timeout_s="${QEMU_TIMEOUT:-15}"
@@ -17,12 +18,14 @@ for harts in $smp_list; do
     exit 1
   fi
   log="$out/qemu-smoke-smp${harts}.log"
+  log_native="$(aista_native_path "$log")"
+  kernel_native="$(aista_native_path "$out/kernel/kernel.elf")"
   echo "=== QEMU virt -smp $harts ==="
   set +e
   timeout "$timeout_s" "$qemu" \
     -machine virt -bios default -m 128M -smp "$harts" \
-    -display none -serial "file:$log" -monitor none \
-    -kernel "$out/kernel/kernel.elf"
+    -display none -serial "file:$log_native" -monitor none \
+    -kernel "$kernel_native"
   qemu_rc=$?
   set -e
   cat "$log"

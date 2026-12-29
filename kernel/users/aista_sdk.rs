@@ -3,6 +3,7 @@
 //! Applications use capabilities, typed RPC and notifications here instead of
 //! constructing syscall numbers or register arguments. The included `kv`
 //! module is a worked service/client protocol built only on this SDK.
+#![allow(dead_code)]
 
 use aista_abi::*;
 use core::cell::Cell;

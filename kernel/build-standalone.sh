@@ -4,7 +4,10 @@ set -euo pipefail
 # is linked into any image; only core/compiler_builtins from the included
 # rustc target sysroot are available.
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/aista-env.sh"
 out="${AISTA_BUILD_DIR:-$repo/target/qemu}"
+out_native="$(aista_native_path "$out")"
+repo_native="$(aista_native_path "$repo")"
 target=riscv64gc-unknown-none-elf
 rustc="${RUSTC:-rustc}"
 rustc_bin="$rustc"
@@ -31,7 +34,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
   -C relocation-model=static -C link-arg=-melf64lriscv)
 
 "$rustc" --crate-name aista_abi --crate-type rlib "${common[@]}" \
-  --emit=dep-info="$out/abi.d",link -o "$out/libaista_abi.rlib" "$repo/kernel/abi.rs"
+  --emit=dep-info="$out_native/abi.d",link -o "$out_native/libaista_abi.rlib" "$repo_native/kernel/abi.rs"
 
 # Test payloads are built before init because init embeds their raw images.
 kernel_suite=()
@@ -53,17 +56,17 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
   if [ "$service" = init ] && [ "${AISTA_RANDOM_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_random_suite)
   fi
-  AISTA_OUT="$out" "$rustc" --crate-name "aista_$service" --crate-type bin \
-    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/user.ld" \
+  AISTA_OUT="$out_native" "$rustc" --crate-name "aista_$service" --crate-type bin \
+    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo_native/kernel/user.ld" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
-    --extern aista_abi="$out/libaista_abi.rlib" \
-    --emit=dep-info="$out/user/$service.d",link -o "$out/user/$service.elf" \
-    "$repo/kernel/users/$service.rs"
-  "$objcopy" -O binary "$out/user/$service.elf" "$out/$service.bin"
+    --extern aista_abi="$out_native/libaista_abi.rlib" \
+    --emit=dep-info="$out_native/user/$service.d",link -o "$out_native/user/$service.elf" \
+    "$repo_native/kernel/users/$service.rs"
+  "$objcopy" -O binary "$out_native/user/$service.elf" "$out_native/$service.bin"
 done
 
-AISTA_OUT="$out" "$rustc" --crate-name aista_kernel --crate-type bin \
-  "${common[@]}" "${kernel_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo/kernel/link.ld" \
+AISTA_OUT="$out_native" "$rustc" --crate-name aista_kernel --crate-type bin \
+  "${common[@]}" "${kernel_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo_native/kernel/link.ld" \
   -C link-arg=--gc-sections -C link-arg=--no-relax \
-  --extern aista_abi="$out/libaista_abi.rlib" --emit=dep-info="$out/kernel.d",link -o "$out/kernel/kernel.elf" "$repo/kernel/main.rs"
+  --extern aista_abi="$out_native/libaista_abi.rlib" --emit=dep-info="$out_native/kernel.d",link -o "$out_native/kernel/kernel.elf" "$repo_native/kernel/main.rs"
 echo "built: $out/kernel/kernel.elf and init/echo/probe/child/waiter/spinner images"

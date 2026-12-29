@@ -21,7 +21,7 @@ pub extern "C" fn service_main(arg: usize) -> ! {
     if arg != 0 {
         // Guard workload: keeps an idle physical hart occupied with a task
         // above the low-priority probe while init checks scheduling order.
-        let mut n = arg;
+        let n = arg;
         unsafe { asm!("2:", "addi {n}, {n}, -1", "bnez {n}, 2b", n = inout(reg) n => _, options(nomem, nostack)); }
         exit(0)
     }

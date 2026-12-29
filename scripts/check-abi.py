@@ -8,9 +8,16 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-abi_src = (ROOT / "kernel/abi.rs").read_text()
-doc_src = (ROOT / "docs/MICROKERNEL.md").read_text()
-dispatch_src = (ROOT / "kernel/objects.rs").read_text() + "\n" + (ROOT / "kernel/main.rs").read_text()
+abi_src = (ROOT / "kernel/abi.rs").read_text(encoding="utf-8")
+doc_src = (ROOT / "docs/MICROKERNEL.md").read_text(encoding="utf-8")
+dispatch_parts = [(ROOT / "kernel/main.rs").read_text(encoding="utf-8")]
+objects_dir = ROOT / "kernel/objects"
+if objects_dir.is_dir():
+    for path in sorted(objects_dir.glob("*.rs")):
+        dispatch_parts.append(path.read_text(encoding="utf-8"))
+elif (ROOT / "kernel/objects.rs").is_file():
+    dispatch_parts.append((ROOT / "kernel/objects.rs").read_text(encoding="utf-8"))
+dispatch_src = "\n".join(dispatch_parts)
 
 abi = {}
 for name, number in re.findall(r"pub const (SYS_[A-Z0-9_]+)\s*:\s*usize\s*=\s*(\d+)\s*;", abi_src):

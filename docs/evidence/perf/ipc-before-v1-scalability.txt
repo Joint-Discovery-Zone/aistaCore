@@ -1,0 +1,109 @@
+=== BEFORE IPC BENCH ===
+--- smp=1 run=1 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=23618 mticks_per_op=5766 ns_per_op=576
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=311498 mticks_per_op=76049 ns_per_op=7604
+BENCH yield_no_other_ready count=4096 total_ticks=235839 mticks_per_op=57577 ns_per_op=5757
+BENCH call_reply count=256 total_ticks=181041 min_ticks=623 median_ticks=674 p95_ticks=709 max_ticks=4672 same_hart=256 cross_hart=0 throughput_calls_per_sec=14140
+BENCH parallel_client worker=0 count=128 total_ticks=90876 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=104661 calls_per_sec=12229
+BENCH parallel_client worker=0 count=128 total_ticks=352701 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=2 count=128 total_ticks=370125 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=1 count=128 total_ticks=398517 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=3 count=128 total_ticks=412901 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=4 calls=512 span_ticks=428160 calls_per_sec=11958
+--- smp=1 run=2 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=20450 mticks_per_op=4992 ns_per_op=499
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=282164 mticks_per_op=68887 ns_per_op=6888
+BENCH yield_no_other_ready count=4096 total_ticks=274887 mticks_per_op=67111 ns_per_op=6711
+BENCH call_reply count=256 total_ticks=214975 min_ticks=721 median_ticks=814 p95_ticks=900 max_ticks=2924 same_hart=256 cross_hart=0 throughput_calls_per_sec=11908
+BENCH parallel_client worker=0 count=128 total_ticks=97138 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=109987 calls_per_sec=11637
+BENCH parallel_client worker=2 count=128 total_ticks=363190 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=0 count=128 total_ticks=384494 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=1 count=128 total_ticks=399537 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=3 count=128 total_ticks=410703 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=4 calls=512 span_ticks=427145 calls_per_sec=11986
+--- smp=1 run=3 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=29946 mticks_per_op=7311 ns_per_op=731
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=380271 mticks_per_op=92839 ns_per_op=9283
+BENCH yield_no_other_ready count=4096 total_ticks=308592 mticks_per_op=75339 ns_per_op=7533
+BENCH call_reply count=256 total_ticks=165450 min_ticks=598 median_ticks=613 p95_ticks=674 max_ticks=1926 same_hart=256 cross_hart=0 throughput_calls_per_sec=15472
+BENCH parallel_client worker=0 count=128 total_ticks=82176 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=96139 calls_per_sec=13314
+BENCH parallel_client worker=1 count=128 total_ticks=332210 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=2 count=128 total_ticks=354565 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=3 count=128 total_ticks=368208 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH parallel_client worker=0 count=128 total_ticks=381032 caller_hart_mask=1 reply_hart_mask=1 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=4 calls=512 span_ticks=402430 calls_per_sec=12722
+--- smp=2 run=1 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=34004 mticks_per_op=8301 ns_per_op=830
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=434259 mticks_per_op=106020 ns_per_op=10602
+BENCH yield_no_other_ready count=4096 total_ticks=445054 mticks_per_op=108655 ns_per_op=10865
+BENCH call_reply count=256 total_ticks=241463 min_ticks=615 median_ticks=871 p95_ticks=1225 max_ticks=4580 same_hart=256 cross_hart=0 throughput_calls_per_sec=10602
+BENCH parallel_client worker=0 count=128 total_ticks=117950 caller_hart_mask=3 reply_hart_mask=3 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=138338 calls_per_sec=9252
+BENCH parallel_client worker=2 count=128 total_ticks=470514 caller_hart_mask=3 reply_hart_mask=3 same_hart=44 cross_hart=84
+BENCH parallel_client worker=3 count=128 total_ticks=490582 caller_hart_mask=3 reply_hart_mask=3 same_hart=47 cross_hart=81
+BENCH parallel_client worker=0 count=128 total_ticks=495678 caller_hart_mask=3 reply_hart_mask=3 same_hart=42 cross_hart=86
+BENCH parallel_client worker=1 count=128 total_ticks=514737 caller_hart_mask=3 reply_hart_mask=3 same_hart=42 cross_hart=86
+BENCH_PARALLEL workers=4 calls=512 span_ticks=538974 calls_per_sec=9499
+--- smp=2 run=2 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=23126 mticks_per_op=5645 ns_per_op=564
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=289223 mticks_per_op=70611 ns_per_op=7061
+BENCH yield_no_other_ready count=4096 total_ticks=243409 mticks_per_op=59426 ns_per_op=5942
+BENCH call_reply count=256 total_ticks=249233 min_ticks=612 median_ticks=657 p95_ticks=3068 max_ticks=10586 same_hart=255 cross_hart=1 throughput_calls_per_sec=10271
+BENCH parallel_client worker=0 count=128 total_ticks=85177 caller_hart_mask=3 reply_hart_mask=3 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=99673 calls_per_sec=12841
+BENCH parallel_client worker=3 count=128 total_ticks=325507 caller_hart_mask=3 reply_hart_mask=3 same_hart=44 cross_hart=84
+BENCH parallel_client worker=0 count=128 total_ticks=329470 caller_hart_mask=3 reply_hart_mask=3 same_hart=48 cross_hart=80
+BENCH parallel_client worker=2 count=128 total_ticks=343324 caller_hart_mask=3 reply_hart_mask=3 same_hart=45 cross_hart=83
+BENCH parallel_client worker=1 count=128 total_ticks=347504 caller_hart_mask=3 reply_hart_mask=3 same_hart=41 cross_hart=87
+BENCH_PARALLEL workers=4 calls=512 span_ticks=373009 calls_per_sec=13726
+--- smp=2 run=3 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=28133 mticks_per_op=6868 ns_per_op=686
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=428704 mticks_per_op=104664 ns_per_op=10466
+BENCH yield_no_other_ready count=4096 total_ticks=369818 mticks_per_op=90287 ns_per_op=9028
+BENCH call_reply count=256 total_ticks=332751 min_ticks=651 median_ticks=1130 p95_ticks=2960 max_ticks=11080 same_hart=255 cross_hart=1 throughput_calls_per_sec=7693
+BENCH parallel_client worker=0 count=128 total_ticks=175870 caller_hart_mask=3 reply_hart_mask=3 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=194423 calls_per_sec=6583
+BENCH parallel_client worker=3 count=128 total_ticks=481892 caller_hart_mask=3 reply_hart_mask=3 same_hart=44 cross_hart=84
+BENCH parallel_client worker=0 count=128 total_ticks=499016 caller_hart_mask=3 reply_hart_mask=3 same_hart=49 cross_hart=79
+BENCH parallel_client worker=1 count=128 total_ticks=502139 caller_hart_mask=3 reply_hart_mask=3 same_hart=47 cross_hart=81
+BENCH parallel_client worker=2 count=128 total_ticks=527566 caller_hart_mask=3 reply_hart_mask=3 same_hart=46 cross_hart=82
+BENCH_PARALLEL workers=4 calls=512 span_ticks=545689 calls_per_sec=9382
+--- smp=4 run=1 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=47004 mticks_per_op=11475 ns_per_op=1147
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=442417 mticks_per_op=108011 ns_per_op=10801
+BENCH yield_no_other_ready count=4096 total_ticks=364914 mticks_per_op=89090 ns_per_op=8909
+BENCH call_reply count=256 total_ticks=346358 min_ticks=702 median_ticks=1116 p95_ticks=2435 max_ticks=12891 same_hart=251 cross_hart=5 throughput_calls_per_sec=7391
+BENCH parallel_client worker=0 count=128 total_ticks=135069 caller_hart_mask=15 reply_hart_mask=15 same_hart=128 cross_hart=0
+BENCH_PARALLEL workers=1 calls=128 span_ticks=159791 calls_per_sec=8010
+BENCH parallel_client worker=0 count=128 total_ticks=437107 caller_hart_mask=15 reply_hart_mask=15 same_hart=80 cross_hart=48
+BENCH parallel_client worker=1 count=128 total_ticks=466518 caller_hart_mask=15 reply_hart_mask=15 same_hart=75 cross_hart=53
+BENCH parallel_client worker=2 count=128 total_ticks=495273 caller_hart_mask=15 reply_hart_mask=15 same_hart=80 cross_hart=48
+BENCH parallel_client worker=3 count=128 total_ticks=558861 caller_hart_mask=15 reply_hart_mask=15 same_hart=99 cross_hart=29
+BENCH_PARALLEL workers=4 calls=512 span_ticks=577399 calls_per_sec=8867
+--- smp=4 run=2 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=49388 mticks_per_op=12057 ns_per_op=1205
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=454903 mticks_per_op=111060 ns_per_op=11106
+BENCH yield_no_other_ready count=4096 total_ticks=419570 mticks_per_op=102434 ns_per_op=10243
+BENCH call_reply count=256 total_ticks=282888 min_ticks=634 median_ticks=1111 p95_ticks=1338 max_ticks=5435 same_hart=249 cross_hart=7 throughput_calls_per_sec=9049
+BENCH parallel_client worker=0 count=128 total_ticks=138526 caller_hart_mask=15 reply_hart_mask=15 same_hart=127 cross_hart=1
+BENCH_PARALLEL workers=1 calls=128 span_ticks=157673 calls_per_sec=8118
+BENCH parallel_client worker=1 count=128 total_ticks=446551 caller_hart_mask=15 reply_hart_mask=15 same_hart=86 cross_hart=42
+BENCH parallel_client worker=2 count=128 total_ticks=492215 caller_hart_mask=15 reply_hart_mask=15 same_hart=90 cross_hart=38
+BENCH parallel_client worker=0 count=128 total_ticks=497320 caller_hart_mask=15 reply_hart_mask=15 same_hart=80 cross_hart=48
+BENCH parallel_client worker=3 count=128 total_ticks=537906 caller_hart_mask=15 reply_hart_mask=15 same_hart=88 cross_hart=40
+BENCH_PARALLEL workers=4 calls=512 span_ticks=554241 calls_per_sec=9237
+--- smp=4 run=3 rc=0 ---
+BENCH empty_syscall_hartid count=4096 total_ticks=59782 mticks_per_op=14595 ns_per_op=1459
+BENCH notify_signal_wait_immediate_pair count=4096 total_ticks=424147 mticks_per_op=103551 ns_per_op=10355
+BENCH yield_no_other_ready count=4096 total_ticks=377811 mticks_per_op=92239 ns_per_op=9223
+BENCH call_reply count=256 total_ticks=306697 min_ticks=624 median_ticks=1127 p95_ticks=1782 max_ticks=15384 same_hart=253 cross_hart=3 throughput_calls_per_sec=8347
+BENCH parallel_client worker=0 count=128 total_ticks=149342 caller_hart_mask=15 reply_hart_mask=15 same_hart=126 cross_hart=2
+BENCH_PARALLEL workers=1 calls=128 span_ticks=171706 calls_per_sec=7454
+BENCH parallel_client worker=2 count=128 total_ticks=483577 caller_hart_mask=15 reply_hart_mask=15 same_hart=83 cross_hart=45
+BENCH parallel_client worker=0 count=128 total_ticks=504804 caller_hart_mask=15 reply_hart_mask=15 same_hart=85 cross_hart=43
+BENCH parallel_client worker=1 count=128 total_ticks=539471 caller_hart_mask=15 reply_hart_mask=15 same_hart=81 cross_hart=47
+BENCH parallel_client worker=3 count=128 total_ticks=545365 caller_hart_mask=15 reply_hart_mask=15 same_hart=82 cross_hart=46
+BENCH_PARALLEL workers=4 calls=512 span_ticks=595701 calls_per_sec=8594

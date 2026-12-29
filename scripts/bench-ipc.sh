@@ -30,7 +30,7 @@ AISTA_BENCH_SUITE=1 bash "$repo/kernel/build-standalone.sh" >/dev/null
     for i in $(seq 1 "$runs"); do
       log="$out/bench-ipc-smp${harts}-${i}.log"
       timeout "$timeout_s" "$qemu" -machine virt -bios default -m 128M -smp "$harts" \
-        -display none -serial "file:$log" -monitor none -kernel "$out/kernel/kernel.elf"
+        -display none -serial "file:$(aista_native_path "$log")" -monitor none -kernel "$(aista_native_path "$out/kernel/kernel.elf")"
       grep -Fq 'aista: bench-ipc-done' "$log" || { echo "FAIL: benchmark did not finish smp=$harts run=$i" >&2; exit 1; }
       grep -Fq 'init: all checks passed' "$log" || { echo "FAIL: regression checks failed smp=$harts run=$i" >&2; exit 1; }
       grep -Fq 'aista: bench-ipc-done' "$log"

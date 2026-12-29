@@ -66,9 +66,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     while count < PAYLOAD_LEN {
         let mut word = 0u64;
         let ptr = &mut word as *mut u64 as usize;
-        unsafe {
-            must(syscall(SYS_NOTIFY_WAIT, NOTIFY, ptr, u64::MAX as usize, 0), "wait");
-        }
+        must(syscall(SYS_NOTIFY_WAIT, NOTIFY, ptr, u64::MAX as usize, 0), "wait");
         if word & UART_IRQ_BIT == 0 {
             exit(3);
         }
@@ -88,9 +86,7 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
                 break;
             }
         }
-        unsafe {
-            must(syscall(SYS_NOTIFY_ACK, NOTIFY, 0, 0, 0), "ack");
-        }
+        must(syscall(SYS_NOTIFY_ACK, NOTIFY, 0, 0, 0), "ack");
     }
     if received != *b"uart-rx:ping\n" || wakeups == 0 {
         exit(5);

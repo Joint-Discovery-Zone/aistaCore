@@ -1,35 +1,16 @@
-//! Physical frame allocator, Sv39 address spaces and explicit user copies.
+//! Physical frame allocator, Sv39 address spaces, page-table reclamation,
+//! and page-wise verified user-memory copies.
 //!
 //! All memory is identity-addressable in S-mode. Frame pages are reference
-//! counted; page-table pages are raw pages owned by exactly one address space.
+//! counted; page-table pages are raw pages owned by exactly one address space
+//! and reclaimed eagerly on `unmap_user` (once empty) and `destroy_address_space`.
 #![allow(static_mut_refs)]
 
+pub use crate::arch::mmu::*;
 use aista_abi::*;
-use core::arch::asm;
-use core::ptr::{addr_of, read_volatile, write_volatile};
+use core::ptr::addr_of;
 
-pub const PAGE_SIZE: usize = 4096;
 pub const ARENA_PAGES: usize = 512;
-const RAM_BASE: usize = 0x8000_0000;
-
-pub const PTE_V: u64 = 1 << 0;
-pub const PTE_R: u64 = 1 << 1;
-pub const PTE_W: u64 = 1 << 2;
-pub const PTE_X: u64 = 1 << 3;
-pub const PTE_U: u64 = 1 << 4;
-const PTE_A: u64 = 1 << 6;
-const PTE_D: u64 = 1 << 7;
-/// Software bit marking a leaf that maps device memory, not an arena frame.
-pub const PTE_IO: u64 = 1 << 8;
-/// Sv39 level-2 leaf: identity-map 1 GiB of RAM to S-mode only.
-pub const RAM_IDENTITY_PTE: u64 = (((RAM_BASE >> 12) as u64) << 10) | 0xcf;
-/// Sv39 level-2 leaf: S-only identity window for low MMIO (PLIC, UART).
-/// U-mode cannot access this window because the U bit is clear.
-pub const LOW_MMIO_IDENTITY_PTE: u64 = 0xc7;
-const PLIC_IDENTITY_PTE: u64 = (((0x0c00_0000usize >> 12) as u64) << 10) | 0xc7;
-const PLIC_CONTEXT_PTE: u64 = (((0x0c20_0000usize >> 12) as u64) << 10) | 0xc7;
-pub const PTE_RXU: u64 = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A | PTE_D;
-pub const PTE_RWU: u64 = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
 
 #[repr(C, align(4096))]
 struct Arena([u8; ARENA_PAGES * PAGE_SIZE]);
@@ -40,8 +21,10 @@ pub static mut PAGE_IS_FRAME: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_REFS: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
 /// Frames whose sole reference has been transferred from a user capability
 /// into the kernel's bounded reuse bank. Never contains mapped or aliased frames.
-static mut FRAME_BANK: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
+pub static mut FRAME_BANK: [bool; ARENA_PAGES] = [false; ARENA_PAGES];
 pub static mut PAGE_GEN: [u16; ARENA_PAGES] = [0; ARENA_PAGES];
+/// Explicit accounting of live page-table raw pages owned by user address spaces.
+pub static mut PT_PAGES_USED: usize = 0;
 
 /// Kernel-only idle page table. It is never freed and has no user mappings.
 #[repr(C, align(4096))]
@@ -70,7 +53,11 @@ pub fn page_index(addr: usize) -> usize {
 
 fn next_generation(g: u16) -> u16 {
     let n = g.wrapping_add(1);
-    if n == 0 { 1 } else { n }
+    if n == 0 {
+        1
+    } else {
+        n
+    }
 }
 
 fn zero_page(ppn: usize) {
@@ -106,6 +93,22 @@ pub fn raw_free(ppn: usize) {
     }
 }
 
+fn alloc_pt_page() -> Option<usize> {
+    let ppn = alloc_raw_page()?;
+    unsafe { PT_PAGES_USED += 1 };
+    Some(ppn)
+}
+
+pub fn free_pt_page(ppn: usize) {
+    raw_free(ppn);
+    unsafe {
+        if PT_PAGES_USED == 0 {
+            panic!("free_pt_page: underflow");
+        }
+        PT_PAGES_USED -= 1;
+    }
+}
+
 /// Allocate a Frame page with its first reference owned by the new cap.
 pub fn alloc_frame_page() -> Option<usize> {
     unsafe {
@@ -135,12 +138,63 @@ pub fn alloc_frame_page() -> Option<usize> {
     None
 }
 
+/// Allocate a contiguous run of `count` physical pages from the arena (used
+/// by `KIND_UNTYPED` memory objects). Returns the starting PPN or None.
+pub fn alloc_contiguous_raw_pages(count: usize) -> Option<usize> {
+    if count == 0 || count > ARENA_PAGES {
+        return None;
+    }
+    unsafe {
+        let mut run = 0usize;
+        let mut start = 0usize;
+        for i in 0..ARENA_PAGES {
+            if !PAGE_USED[i] {
+                if run == 0 {
+                    start = i;
+                }
+                run += 1;
+                if run == count {
+                    for p in start..(start + count) {
+                        PAGE_USED[p] = true;
+                        PAGE_IS_FRAME[p] = false;
+                        PAGE_REFS[p] = 0;
+                        PAGE_GEN[p] = next_generation(PAGE_GEN[p]);
+                        zero_page(p);
+                    }
+                    return Some(start);
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    None
+}
+
+/// Promote a raw page owned by an Untyped object into a reference-counted Frame.
+pub fn promote_raw_to_frame(ppn: usize) -> Option<u16> {
+    unsafe {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || PAGE_IS_FRAME[ppn] {
+            return None;
+        }
+        PAGE_IS_FRAME[ppn] = true;
+        PAGE_REFS[ppn] = 1;
+        PAGE_GEN[ppn] = next_generation(PAGE_GEN[ppn]);
+        zero_page(ppn);
+        Some(PAGE_GEN[ppn])
+    }
+}
+
 /// Transfer a sole frame reference into the kernel reuse bank. Fails when
 /// another cap or any mapping still aliases the physical page.
 pub fn bank_frame(ppn: usize) -> bool {
     unsafe {
-        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn]
-            || PAGE_REFS[ppn] != 1 || FRAME_BANK[ppn] {
+        if ppn >= ARENA_PAGES
+            || !PAGE_USED[ppn]
+            || !PAGE_IS_FRAME[ppn]
+            || PAGE_REFS[ppn] != 1
+            || FRAME_BANK[ppn]
+        {
             return false;
         }
         FRAME_BANK[ppn] = true;
@@ -171,32 +225,26 @@ pub fn frame_ref_dec(ppn: usize) {
     }
 }
 
-pub fn read_pte(table: usize, index: usize) -> u64 {
-    unsafe { read_volatile((table + index * 8) as *const u64) }
+pub fn banked_frame_count() -> usize {
+    let mut n = 0usize;
+    unsafe {
+        for i in 0..ARENA_PAGES {
+            if FRAME_BANK[i] {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
-pub fn write_pte(table: usize, index: usize, value: u64) {
-    unsafe { write_volatile((table + index * 8) as *mut u64, value) };
-}
-
-fn pte_pa(pte: u64) -> usize {
-    ((pte >> 10) << 12) as usize
-}
-
-fn is_leaf(pte: u64) -> bool {
-    pte & (PTE_R | PTE_W | PTE_X) != 0
-}
-
-/// Create an empty user page table with only the S-mode identity leaf.
+/// Create an empty user page table with S-mode identity mappings for RAM and PLIC.
 pub fn create_user_root() -> Option<usize> {
-    let ppn = alloc_raw_page()?;
+    let ppn = alloc_pt_page()?;
     let root = page_addr(ppn);
-    // Keep only the PLIC pages the kernel itself touches as S-only identity
-    // mappings. The previous 1 GiB leaf made the entire low MMIO window
-    // unmappable for user drivers. Two 2 MiB leaves cover PLIC priority,
-    // enable, and all four S-mode contexts without exposing them to U-mode.
-    let Some(l1_ppn) = alloc_raw_page() else {
-        raw_free(ppn);
+    // Two 2 MiB leaves cover PLIC priority, enable, and all four S-mode
+    // contexts without exposing them to U-mode or blocking low MMIO windows.
+    let Some(l1_ppn) = alloc_pt_page() else {
+        free_pt_page(ppn);
         return None;
     };
     let l1 = page_addr(l1_ppn);
@@ -208,7 +256,7 @@ pub fn create_user_root() -> Option<usize> {
 }
 
 /// Translate a user protection bit set into leaf PTE flags.
-/// W^X is not enforced by hardware; callers may choose R|W|X.
+/// Enforces strict W^X: a user page may never be simultaneously writable and executable.
 pub fn user_pte_flags(prot: usize) -> Option<u64> {
     let allowed = PROT_READ | PROT_WRITE | PROT_EXEC;
     if prot == 0 || prot & !allowed != 0 {
@@ -216,6 +264,9 @@ pub fn user_pte_flags(prot: usize) -> Option<u64> {
     }
     if prot & PROT_WRITE != 0 && prot & PROT_READ == 0 {
         return None; // RISC-V reserved encoding: W=1,R=0
+    }
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return None; // W^X invariant
     }
     let mut f = PTE_V | PTE_U | PTE_A | PTE_D;
     if prot & PROT_READ != 0 {
@@ -244,8 +295,17 @@ pub fn prot_from_leaf(pte: u64) -> usize {
     p
 }
 
-/// Map one user 4 KiB page. Fails without leaving a half-built mapping if the
-/// address is invalid/occupied or a page-table page cannot be allocated.
+fn table_is_empty(table: usize) -> bool {
+    for i in 0..512 {
+        if read_pte(table, i) & PTE_V != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Map one user 4 KiB page. Fails atomically without leaving dangling parent
+/// PTEs or leaking newly allocated intermediate page-table pages.
 fn map_user_inner(root: usize, va: usize, pa: usize, flags: u64, io: bool) -> Result<(), isize> {
     if va & (PAGE_SIZE - 1) != 0 || pa & (PAGE_SIZE - 1) != 0 || va >> 38 != 0 {
         return Err(ERR_INVAL);
@@ -256,36 +316,36 @@ fn map_user_inner(root: usize, va: usize, pa: usize, flags: u64, io: bool) -> Re
     if vpn2 == 2 {
         return Err(ERR_INVAL); // never replace the kernel identity leaf
     }
-    let mut created: [Option<usize>; 2] = [None, None];
+    // Track (parent_table, parent_idx, child_ppn) so rollback zeroes parent
+    // PTEs before freeing newly created intermediate tables.
+    let mut created: [Option<(usize, usize, usize)>; 2] = [None, None];
+    let rollback = |entries: [Option<(usize, usize, usize)>; 2]| {
+        for entry in entries.into_iter().rev().flatten() {
+            write_pte(entry.0, entry.1, 0);
+            free_pt_page(entry.2);
+        }
+    };
     let mut table = root;
     for (level, idx) in [vpn2, vpn1].into_iter().enumerate() {
         let pte = read_pte(table, idx);
         if pte & PTE_V == 0 {
-            let Some(child_ppn) = alloc_raw_page() else {
-                for ppn in created.into_iter().flatten() {
-                    raw_free(ppn);
-                }
+            let Some(child_ppn) = alloc_pt_page() else {
+                rollback(created);
                 return Err(ERR_NOMEM);
             };
-            created[level] = Some(child_ppn);
-            let next = page_addr(child_ppn);
-            // PTEs store physical page numbers, not arena indices.
+            created[level] = Some((table, idx, child_ppn));
             let child_pa = page_addr(child_ppn);
             write_pte(table, idx, (((child_pa >> 12) as u64) << 10) | PTE_V);
-            table = next;
+            table = child_pa;
         } else if is_leaf(pte) {
-            for ppn in created.into_iter().flatten() {
-                raw_free(ppn);
-            }
+            rollback(created);
             return Err(ERR_INVAL);
         } else {
             table = pte_pa(pte);
         }
     }
     if read_pte(table, vpn0) & PTE_V != 0 {
-        for ppn in created.into_iter().flatten() {
-            raw_free(ppn);
-        }
+        rollback(created);
         return Err(ERR_INVAL);
     }
     let tag = if io { PTE_IO } else { 0 };
@@ -323,17 +383,50 @@ fn find_leaf(root: usize, va: usize) -> Option<(usize, usize, u64)> {
     Some((l0, idx, leaf))
 }
 
-/// Remove one user mapping and return the mapped physical address and PTE.
-pub fn unmap_user(root: usize, va: usize) -> Option<(usize, u64)> {
-    if va & (PAGE_SIZE - 1) != 0 {
+/// Remove one user mapping and unlink any intermediate page tables that became
+/// completely empty. Returns `(pa, leaf, unlinked_pt_ppns)` so the caller can
+/// complete a synchronous TLB shootdown before freeing the page-table pages.
+pub fn unmap_user(root: usize, va: usize) -> Option<(usize, u64, [Option<usize>; 2])> {
+    if va & (PAGE_SIZE - 1) != 0 || va >> 38 != 0 {
         return None;
     }
-    let (table, idx, leaf) = find_leaf(root, va)?;
-    if leaf & PTE_U == 0 {
+    let vpn2 = (va >> 30) & 0x1ff;
+    let vpn1 = (va >> 21) & 0x1ff;
+    let vpn0 = (va >> 12) & 0x1ff;
+    let e2 = read_pte(root, vpn2);
+    if e2 & PTE_V == 0 || is_leaf(e2) {
         return None;
     }
-    write_pte(table, idx, 0);
-    Some((pte_pa(leaf), leaf))
+    let l1 = pte_pa(e2);
+    let e1 = read_pte(l1, vpn1);
+    if e1 & PTE_V == 0 || is_leaf(e1) {
+        return None;
+    }
+    let l0 = pte_pa(e1);
+    let leaf = read_pte(l0, vpn0);
+    if leaf & PTE_V == 0 || !is_leaf(leaf) || leaf & PTE_U == 0 {
+        return None;
+    }
+    write_pte(l0, vpn0, 0);
+    let mut reclaimed: [Option<usize>; 2] = [None, None];
+    if table_is_empty(l0) {
+        write_pte(l1, vpn1, 0);
+        reclaimed[0] = Some(page_index(l0));
+        // vpn2 == 0 holds S-only PLIC leaves in l1[96..97], so table_is_empty
+        // naturally preserves it while empty user-only l1 tables are reclaimed.
+        if vpn2 != 0 && table_is_empty(l1) {
+            write_pte(root, vpn2, 0);
+            reclaimed[1] = Some(page_index(l1));
+        }
+    }
+    Some((pte_pa(leaf), leaf, reclaimed))
+}
+
+/// Free intermediate page tables unlinked by `unmap_user` after TLB shootdown.
+pub fn finish_reclaimed_pts(reclaimed: [Option<usize>; 2]) {
+    for ppn in reclaimed.into_iter().flatten() {
+        free_pt_page(ppn);
+    }
 }
 
 /// Read a user leaf without changing it.
@@ -366,6 +459,7 @@ pub fn protect_user(root: usize, va: usize, new_flags: u64) -> bool {
 }
 
 /// Destroy an address space, releasing user frames and all page-table pages.
+/// Caller must have switched away from `root` and completed TLB shootdown.
 pub fn destroy_address_space(root: usize) {
     for i2 in 0..512usize {
         if i2 == 2 {
@@ -403,17 +497,15 @@ pub fn destroy_address_space(root: usize) {
                     }
                 }
             }
-            // l0 is a page-table raw page owned by this address space.
-            raw_free(page_index(l0));
+            free_pt_page(page_index(l0));
         }
-        // l1 is a page-table raw page owned by this address space.
-        raw_free(page_index(l1));
+        free_pt_page(page_index(l1));
     }
-    // root is a page-table raw page owned by this address space.
-    raw_free(page_index(root));
+    free_pt_page(page_index(root));
 }
 
 /// Translate a user virtual address, enforcing U and the requested access.
+#[inline]
 pub fn translate_user(root: usize, va: usize, write: bool) -> Option<usize> {
     let (_, _, leaf) = find_leaf(root, va)?;
     if leaf & PTE_U == 0 {
@@ -430,6 +522,7 @@ pub fn translate_user(root: usize, va: usize, write: bool) -> Option<usize> {
 }
 
 /// Check that a user address has an executable U mapping (instruction fetch).
+#[inline]
 pub fn translate_user_exec(root: usize, va: usize) -> Option<usize> {
     let (_, _, leaf) = find_leaf(root, va)?;
     if leaf & PTE_U == 0 || leaf & PTE_X == 0 {
@@ -438,63 +531,96 @@ pub fn translate_user_exec(root: usize, va: usize) -> Option<usize> {
     Some(pte_pa(leaf) + (va & (PAGE_SIZE - 1)))
 }
 
+/// Verify an entire `[ptr, ptr + len)` user range by stepping page-by-page.
 pub fn user_range_ok(root: usize, ptr: usize, len: usize, write: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
     if ptr.checked_add(len).is_none() {
         return false;
     }
-    for i in 0..len {
-        if translate_user(root, ptr + i, write).is_none() {
+    let mut off = 0usize;
+    while off < len {
+        let va = ptr + off;
+        if translate_user(root, va, write).is_none() {
             return false;
         }
+        let page_rem = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+        off += page_rem.min(len - off);
     }
     true
 }
 
+/// Copy bytes from verified user memory page-by-page (single walk per page).
 pub fn copy_from_user(root: usize, ptr: usize, out: &mut [u8]) -> Result<(), ()> {
-    if !user_range_ok(root, ptr, out.len(), false) {
+    let len = out.len();
+    if len == 0 {
+        return Ok(());
+    }
+    if ptr.checked_add(len).is_none() {
         return Err(());
     }
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pa = translate_user(root, ptr + i, false).ok_or(())?;
-        *slot = unsafe { read_volatile(pa as *const u8) };
+    // Validate every page first so an unmapped tail never partially mutates `out`.
+    if !user_range_ok(root, ptr, len, false) {
+        return Err(());
+    }
+    let mut off = 0usize;
+    while off < len {
+        let va = ptr + off;
+        let pa = translate_user(root, va, false).ok_or(())?;
+        let chunk = (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(pa as *const u8, out.as_mut_ptr().add(off), chunk);
+        }
+        off += chunk;
     }
     Ok(())
 }
 
+/// Copy bytes into verified user memory page-by-page with full pre-validation.
 pub fn copy_to_user(root: usize, ptr: usize, data: &[u8]) -> Result<(), ()> {
-    if !user_range_ok(root, ptr, data.len(), true) {
+    let len = data.len();
+    if len == 0 {
+        return Ok(());
+    }
+    if ptr.checked_add(len).is_none() {
         return Err(());
     }
-    for (i, &byte) in data.iter().enumerate() {
-        let pa = translate_user(root, ptr + i, true).ok_or(())?;
-        unsafe { write_volatile(pa as *mut u8, byte) };
+    if !user_range_ok(root, ptr, len, true) {
+        return Err(());
+    }
+    let mut off = 0usize;
+    while off < len {
+        let va = ptr + off;
+        let pa = translate_user(root, va, true).ok_or(())?;
+        let chunk = (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr().add(off), pa as *mut u8, chunk);
+        }
+        off += chunk;
     }
     fence_rw();
     Ok(())
 }
 
-pub fn fence_rw() {
-    unsafe { asm!("fence rw, rw", options(nostack)) };
-}
-
-pub fn fence_i() {
-    unsafe { asm!("fence.i", options(nostack)) };
-}
-
-pub fn flush_local_tlb() {
-    unsafe { asm!("sfence.vma", options(nostack)) };
-}
-
-/// Install a page-table root and invalidate non-global translations.
-/// # Safety
-/// `root` must be a live page table whose identity map covers this kernel.
-pub unsafe fn switch_address_space(root: usize) {
-    let satp = (8usize << 60) | (root >> 12);
-    asm!("csrw satp, {}", "sfence.vma", in(reg) satp);
-}
-
-pub fn read_time() -> u64 {
-    let t: u64;
-    unsafe { asm!("rdtime {}", out(reg) t, options(nostack, nomem)) };
-    t
+/// Copy bytes directly from verified user memory into a kernel-addressed frame.
+pub fn copy_from_user_to_pa(root: usize, ptr: usize, dst_pa: usize, len: usize) -> Result<(), ()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if ptr.checked_add(len).is_none() || !user_range_ok(root, ptr, len, false) {
+        return Err(());
+    }
+    let mut off = 0usize;
+    while off < len {
+        let va = ptr + off;
+        let pa = translate_user(root, va, false).ok_or(())?;
+        let chunk = (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(pa as *const u8, (dst_pa + off) as *mut u8, chunk);
+        }
+        off += chunk;
+    }
+    fence_rw();
+    Ok(())
 }
