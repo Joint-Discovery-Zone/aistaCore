@@ -326,3 +326,30 @@ pub(crate) unsafe fn sys_mmio_map(
     crate::tlb_shootdown_locked(hart);
     0
 }
+
+/// Return the physical DMA bus address of a writable Frame capability.
+/// Strictly gated by `RIGHT_DMA` on an authority capability so ordinary tasks
+/// remain completely isolated from physical addresses.
+pub(crate) unsafe fn sys_frame_dma_addr(
+    cur: usize,
+    auth_handle: usize,
+    frame_handle: usize,
+) -> isize {
+    if let Err(e) = lookup_rights(cur, auth_handle, KIND_AUTHORITY, RIGHT_DMA as u32) {
+        return e;
+    }
+    let fcap = match lookup_rights(
+        cur,
+        frame_handle,
+        KIND_FRAME,
+        (PROT_READ | PROT_WRITE) as u32,
+    ) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let ppn = fcap.idx as usize;
+    if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || !PAGE_IS_FRAME[ppn] {
+        return ERR_BADF;
+    }
+    page_addr(ppn) as isize
+}

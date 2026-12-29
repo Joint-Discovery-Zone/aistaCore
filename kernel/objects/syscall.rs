@@ -169,6 +169,7 @@ pub unsafe fn sys_dispatch(
         SYS_UNTYPED_RETYPE => sys_untyped_retype(cur, a0, a1, a2),
         SYS_ACCOUNTING_INFO => sys_accounting_info(cur, a0, a1),
         SYS_TASK_AFFINITY => sys_task_affinity(cur, a0, a1),
+        SYS_FRAME_DMA_ADDR => sys_frame_dma_addr(cur, a0, a1),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
             // site 0 maps to 1 (RECV_REPLY copy fault) for backward compatibility.

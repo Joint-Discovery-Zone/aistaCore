@@ -145,6 +145,10 @@ pub const SYS_ACCOUNTING_INFO: usize = 48;
 /// `a1 == 0` allows any online hart; nonzero masks must intersect online harts
 /// and trigger an IPI forced migration if the task is running on another hart.
 pub const SYS_TASK_AFFINITY: usize = 49;
+/// Query the physical DMA bus address of a pinned Frame capability (`a1`,
+/// requiring PROT_READ|PROT_WRITE) using an authority (`a0`) carrying RIGHT_DMA.
+/// Ordinary unprivileged tasks never hold RIGHT_DMA and never observe PPNs.
+pub const SYS_FRAME_DMA_ADDR: usize = 50;
 
 /// Structured full-kernel resource and memory accounting returned by
 /// `SYS_ACCOUNTING_INFO`. Covers every object pool, page table, user frame,

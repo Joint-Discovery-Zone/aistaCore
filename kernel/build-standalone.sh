@@ -38,7 +38,7 @@ common=(--edition=2021 --target "$target" --sysroot "$sysroot"
 
 # Test payloads are built before init because init embeds their raw images.
 kernel_suite=()
-for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client mem_service ring_service ring_client affinity_probe fuzz_worker bench_ipc bench_parallel migrator chaos cap_churn sched_worker init; do
+for service in echo probe child waiter spinner notify_mask replier caller cap_receiver shared_frame tlb_toucher frame_sharer wait_cycler uart_driver uart_irq_driver uart_rx_driver audit_service kv_service kv_client blob_service blob_client mem_service ring_service ring_client registry_service uart_service service_client virtio_blk_driver elf_demo affinity_probe fuzz_worker bench_ipc bench_parallel migrator chaos cap_churn sched_worker init; do
   init_suite=()
   if [ "$service" = init ] && [ "${AISTA_UART_RX_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_uart_rx_suite)
@@ -56,13 +56,24 @@ for service in echo probe child waiter spinner notify_mask replier caller cap_re
   if [ "$service" = init ] && [ "${AISTA_RANDOM_SUITE:-0}" = 1 ]; then
     init_suite+=(--cfg aista_random_suite)
   fi
+  if [ "$service" = init ] && [ "${AISTA_VIRTIO_SUITE:-0}" = 1 ]; then
+    init_suite+=(--cfg aista_virtio_suite)
+  fi
+  linker_script="$repo_native/kernel/user.ld"
+  if [ "$service" = elf_demo ]; then
+    linker_script="$repo_native/kernel/user-elf.ld"
+  fi
   AISTA_OUT="$out_native" "$rustc" --crate-name "aista_$service" --crate-type bin \
-    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$repo_native/kernel/user.ld" \
+    "${common[@]}" "${init_suite[@]}" -C linker="$ld" -C link-arg=-T -C link-arg="$linker_script" \
     -C link-arg=--gc-sections -C link-arg=--no-relax \
     --extern aista_abi="$out_native/libaista_abi.rlib" \
     --emit=dep-info="$out_native/user/$service.d",link -o "$out_native/user/$service.elf" \
     "$repo_native/kernel/users/$service.rs"
-  "$objcopy" -O binary "$out_native/user/$service.elf" "$out_native/$service.bin"
+  if [ "$service" = elf_demo ]; then
+    cp "$out_native/user/$service.elf" "$out_native/$service.elf"
+  else
+    "$objcopy" -O binary "$out_native/user/$service.elf" "$out_native/$service.bin"
+  fi
 done
 
 AISTA_OUT="$out_native" "$rustc" --crate-name aista_kernel --crate-type bin \

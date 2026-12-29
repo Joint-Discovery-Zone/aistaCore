@@ -10,6 +10,8 @@
 
 #[path = "../user_common.rs"]
 mod common;
+#[path = "elf_loader.rs"]
+mod elf_loader;
 
 use aista_abi::*;
 use common::{exit, log, log_dec, syscall, syscall5};
@@ -45,6 +47,12 @@ static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob
 static MEM_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/mem_service.bin"));
 static RING_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_service.bin"));
 static RING_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_client.bin"));
+static REGISTRY_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/registry_service.bin"));
+static UART_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_service.bin"));
+static SERVICE_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/service_client.bin"));
+static ELF_DEMO_ELF: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/elf_demo.elf"));
+#[cfg(aista_virtio_suite)]
+static VIRTIO_BLK_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/virtio_blk_driver.bin"));
 static AFFINITY_PROBE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/affinity_probe.bin"));
 #[cfg(aista_random_suite)]
 static FUZZ_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fuzz_worker.bin"));
@@ -2115,6 +2123,206 @@ fn test_injected_reply_receive_retry() {
     done("opt-in 6-site deterministic fault injection matrix rollback and zero-leak verified");
 }
 
+fn test_user_elf64_loader() {
+    let before = get_accounting_info();
+    // Reject truncated/malformed ELF header cleanly in U-mode without leaking AS.
+    let bad_as = as_create();
+    let bad_img = [0u8; 32];
+    if elf_loader::load_elf64_into(AUTH, bad_as, &bad_img, 0, syscall, syscall5).is_ok() {
+        fail("ELF loader accepted invalid header");
+    }
+    delete_cap(bad_as, "delete bad ELF AS");
+
+    // Load genuine multi-segment W^X RISC-V ELF64 executable (.text/.rodata/.data/.bss).
+    let elf_as = as_create();
+    let tcb = match elf_loader::load_elf64_into(AUTH, elf_as, ELF_DEMO_ELF, 0x55, syscall, syscall5) {
+        Ok(h) => h,
+        Err(_) => fail("U-mode ELF64 load failed"),
+    };
+    start_task(tcb, "start ELF64 loaded task");
+    if wait_status(tcb) != 0 {
+        fail("ELF64 loaded task exited nonzero");
+    }
+    cleanup_task(tcb, elf_as);
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "ELF64 loader leaked resources");
+    done("pure U-mode ELF64 loader with W^X segments, .data and zeroed .bss");
+}
+
+fn test_dma_addr_capability_boundary() {
+    let before = get_accounting_info();
+    let f = frame_alloc();
+    let pa = syscall(SYS_FRAME_DMA_ADDR, AUTH, f, 0, 0);
+    if pa < 0 || (pa as usize) < 0x8020_0000 || (pa as usize & 0xfff) != 0 {
+        fail("SYS_FRAME_DMA_ADDR valid query failed");
+    }
+    // Derived authority lacking RIGHT_DMA must be rejected with ERR_PERM.
+    let no_dma_auth = must(
+        syscall(SYS_DERIVE, AUTH, RIGHT_ALLOC_FRAME, 0, 0),
+        "derive no-DMA auth",
+    );
+    expect_eq(
+        syscall(SYS_FRAME_DMA_ADDR, no_dma_auth, f, 0, 0),
+        ERR_PERM,
+        "authority without RIGHT_DMA rejected",
+    );
+    // Read-only frame capability must be rejected with ERR_PERM.
+    let ro_f = must(syscall(SYS_DERIVE, f, PROT_READ, 0, 0), "derive ro frame");
+    expect_eq(
+        syscall(SYS_FRAME_DMA_ADDR, AUTH, ro_f, 0, 0),
+        ERR_PERM,
+        "read-only frame DMA query rejected",
+    );
+    expect_eq(
+        syscall(SYS_FRAME_DMA_ADDR, f, f, 0, 0),
+        ERR_BADF,
+        "non-authority handle DMA query rejected",
+    );
+    delete_cap(ro_f, "delete ro frame");
+    delete_cap(no_dma_auth, "delete no-DMA auth");
+    delete_cap(f, "delete DMA test frame");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "DMA cap boundary test leaked resources");
+    done("capability-gated DMA address query enforces RIGHT_DMA and RW frame rights");
+}
+
+fn test_registry_and_persistent_uart_service() {
+    let before = get_accounting_info();
+    const REG_MAGIC: u64 = 0x5245_4753_5643_0001;
+    const REG_OP_REGISTER: u64 = 1;
+    const REG_OP_SHUTDOWN: u64 = 3;
+    const SVC_UART_ID: u64 = 0x5541_5254;
+
+    let reg_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "reg rpc ep");
+    let reg_in = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "reg inbox ep");
+    let reg_out = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "reg outbox ep");
+    let (reg_as, reg_tcb) = load_task(REGISTRY_SERVICE_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, reg_tcb, 0, reg_ep, RIGHT_RECV), 0, "grant reg rpc recv");
+    expect_eq(syscall(SYS_CAP_GRANT, reg_tcb, 1, reg_in, RIGHT_RECV), 1, "grant reg inbox recv");
+    expect_eq(syscall(SYS_CAP_GRANT, reg_tcb, 2, reg_out, RIGHT_SEND), 2, "grant reg outbox send");
+    start_task(reg_tcb, "start registry service");
+
+    // Start persistent U-mode 16550 UART driver service with ONLY MMIO + IRQ10 + RPC recv.
+    let uart_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "uart svc ep");
+    let uart_mmio = must(syscall(SYS_MMIO_CREATE, AUTH, 0x1000_0000, 1, 0), "uart svc mmio");
+    let uart_irq = must(syscall(SYS_IRQ_CREATE, AUTH, 10, 0, 0), "uart svc irq 10");
+    let uart_as = as_create();
+    expect_eq(
+        syscall(SYS_MMIO_MAP, uart_as, uart_mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map UART MMIO into persistent uart_service",
+    );
+    let uart_tcb = load_into(uart_as, UART_SERVICE_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, uart_tcb, 0, uart_ep, RIGHT_RECV), 0, "grant uart svc ep");
+    expect_eq(syscall(SYS_CAP_GRANT, uart_tcb, 1, uart_irq, RIGHT_WAIT), 1, "grant uart svc irq");
+    start_task(uart_tcb, "start persistent uart_service");
+
+    // Register uart_service's send capability into registry_service.
+    let uart_send = must(syscall(SYS_DERIVE, uart_ep, RIGHT_SEND, 0, 0), "derive uart svc send");
+    let env = [REG_MAGIC, REG_OP_REGISTER, SVC_UART_ID, 0];
+    let moved = [uart_send as u64];
+    expect_eq(
+        syscall(SYS_CAP_SEND_TAGGED, reg_in, env.as_ptr() as usize, moved.as_ptr() as usize, 1),
+        0,
+        "queue uart cap for registry",
+    );
+    let reg_req = [REG_MAGIC, REG_OP_REGISTER, SVC_UART_ID, 0];
+    let mut reg_rep = [0u64; 4];
+    expect_eq(
+        syscall(SYS_CALL, reg_ep, reg_req.as_ptr() as usize, reg_rep.as_mut_ptr() as usize, 0),
+        0,
+        "register uart_service",
+    );
+    if reg_rep[0] != REG_MAGIC || reg_rep[1] != 0 {
+        fail("registry_service register failed");
+    }
+
+    // Launch ordinary client holding ONLY Registry send cap + outbox recv cap.
+    let (cli_as, cli_tcb) = load_task(SERVICE_CLIENT_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, cli_tcb, 0, reg_ep, RIGHT_SEND), 0, "grant client reg send");
+    expect_eq(syscall(SYS_CAP_GRANT, cli_tcb, 1, reg_out, RIGHT_RECV), 1, "grant client inbox recv");
+    start_task(cli_tcb, "start discovery service client");
+
+    if wait_status(cli_tcb) != 0 {
+        fail("service_client failed");
+    }
+    if wait_status(uart_tcb) != 0 {
+        fail("persistent uart_service shutdown failed");
+    }
+    let bye_req = [REG_MAGIC, REG_OP_SHUTDOWN, 0, 0];
+    expect_eq(
+        syscall(SYS_CALL, reg_ep, bye_req.as_ptr() as usize, reg_rep.as_mut_ptr() as usize, 0),
+        0,
+        "shutdown registry_service",
+    );
+    if wait_status(reg_tcb) != 0 {
+        fail("registry_service shutdown failed");
+    }
+    cleanup_task(cli_tcb, cli_as);
+    cleanup_task(uart_tcb, uart_as);
+    cleanup_task(reg_tcb, reg_as);
+    delete_cap(uart_irq, "delete uart svc irq");
+    delete_cap(uart_mmio, "delete uart svc mmio");
+    delete_cap(uart_ep, "delete uart svc ep");
+    delete_cap(reg_out, "delete reg outbox");
+    delete_cap(reg_in, "delete reg inbox");
+    delete_cap(reg_ep, "delete reg ep");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "registry/uart service stack leaked resources");
+    done("Service Registry discovery and persistent U-mode UART driver service RPC");
+}
+
+#[cfg(aista_virtio_suite)]
+fn test_virtio_blk_dma_driver() {
+    let before = get_accounting_info();
+    let mmio = must(
+        syscall(SYS_MMIO_CREATE, AUTH, 0x1000_1000, 8, 0),
+        "create VirtIO-MMIO 8-slot capability",
+    );
+    let dma_frame = frame_alloc();
+    let dma_pa = must(
+        syscall(SYS_FRAME_DMA_ADDR, AUTH, dma_frame, 0, 0),
+        "query VirtIO DMA frame physical address",
+    );
+    let drv_as = as_create();
+    expect_eq(
+        syscall(SYS_MMIO_MAP, drv_as, mmio, 0x3000_0000, PROT_READ | PROT_WRITE),
+        0,
+        "map VirtIO-MMIO window into driver AS",
+    );
+    map_page(
+        drv_as,
+        dma_frame,
+        0x3100_0000,
+        PROT_READ | PROT_WRITE,
+        "map DMA frame into driver AS",
+    );
+    let drv_tcb = load_into(drv_as, VIRTIO_BLK_DRIVER_IMG, dma_pa);
+    let mut irqs = [0usize; 8];
+    for k in 0..8usize {
+        let irq = must(syscall(SYS_IRQ_CREATE, AUTH, 1 + k, 0, 0), "bind virtio PLIC irq");
+        irqs[k] = irq;
+        expect_eq(
+            syscall(SYS_CAP_GRANT, drv_tcb, 1 + k, irq, RIGHT_WAIT),
+            (1 + k) as isize,
+            "grant virtio irq to driver",
+        );
+    }
+    start_task(drv_tcb, "start U-mode VirtIO-BLK DMA driver");
+    if wait_status(drv_tcb) != 0 {
+        fail("U-mode VirtIO-BLK DMA driver failed");
+    }
+    cleanup_task(drv_tcb, drv_as);
+    for k in 0..8usize {
+        delete_cap(irqs[k], "delete virtio irq");
+    }
+    delete_cap(dma_frame, "delete virtio DMA frame");
+    delete_cap(mmio, "delete virtio MMIO cap");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "VirtIO-BLK DMA driver test leaked resources");
+    done("opt-in U-mode VirtIO-MMIO v2 block driver DMA write/readback and PLIC IRQ");
+}
+
 fn test_blob_sdk_zero_copy_shared_frame() {
     // Ordinary client owns the frame and maps it; the service receives a
     // derived Frame capability over the endpoint, maps the same physical page
@@ -2421,6 +2629,11 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_invalid_syscall_matrix();
     test_mmio_capability_and_user_uart();
     test_interrupt_driven_user_uart();
+    test_dma_addr_capability_boundary();
+    test_user_elf64_loader();
+    test_registry_and_persistent_uart_service();
+    #[cfg(aista_virtio_suite)]
+    test_virtio_blk_dma_driver();
     #[cfg(aista_uart_rx_suite)]
     test_external_uart_rx_interrupt();
     test_sdk_kv_service_and_recovery();

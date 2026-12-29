@@ -79,6 +79,12 @@ for harts in $smp_list; do
     "aista: user-irq-uart-ok" \
     "aista: user-irq-uart-restarted" \
     "init: PLIC UART interrupt drives user output, blocked-driver death unbinds, restart reuses source passed" \
+    "init: capability-gated DMA address query enforces RIGHT_DMA and RW frame rights passed" \
+    "aista: user-elf64-loaded-ok" \
+    "init: pure U-mode ELF64 loader with W^X segments, .data and zeroed .bss passed" \
+    "aista: uart-service-rpc-ok" \
+    "aista: registry-service-done" \
+    "init: Service Registry discovery and persistent U-mode UART driver service RPC passed" \
     "aista: kv-sdk-client-ok" \
     "kv_client: in-flight result=no-entry" \
     "aista: kv-sdk-client-recovered" \
@@ -86,7 +92,7 @@ for harts in $smp_list; do
     "echo: first reply sent on hart " \
     "init: all checks passed" \
     "aista: exit task=0 code=0" \
-    "AISTA_DONE exited=639 faulted=5 killed=9 bad=4 harts_used="
+    "AISTA_DONE exited=643 faulted=5 killed=9 bad=4 harts_used="
   do
     if ! grep -Fq -- "$needle" <<<"$serial"; then
       echo "FAIL: missing serial expectation for -smp $harts: $needle" >&2
@@ -103,7 +109,7 @@ for harts in $smp_list; do
   done
 
   done_line="$(grep -E '^AISTA_DONE ' <<<"$serial" | tail -n 1 | tr -d '\r')"
-  prefix="AISTA_DONE exited=639 faulted=5 killed=9 bad=4 harts_used="
+  prefix="AISTA_DONE exited=643 faulted=5 killed=9 bad=4 harts_used="
   case "$done_line" in
     "$prefix"*" status=2") used="${done_line#"$prefix"}" ;;
     *) echo "FAIL: unexpected final line for -smp $harts: $done_line" >&2; exit 1 ;;
