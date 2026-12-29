@@ -1,12 +1,11 @@
 //! Kernel objects, capabilities, IPC, notifications, address spaces, and task lifecycle.
 //!
-//! Submodules:
-//! - `capability`: generation-tagged handle encoding/decoding, derive, grant, revoke, delete
-//! - `task`: bootstrap, lifecycle, wait/kill, scheduling policy/priority/affinity
-//! - `space`: address spaces, frames, donation bank, mappings, MMIO
-//! - `ipc`: synchronous endpoints, call/one-shot reply, atomic capability transfer
-//! - `notify`: 64-bit masked notifications and PLIC IRQ delegation
-//! - `syscall`: accounting and syscall dispatch
+//! Concurrency model:
+//! - Structural/lifecycle mutations (create, destroy, revoke, grant, map/unmap,
+//!   kill, exit, fault cleanup) hold `KERNEL_RW.write_lock(hart)`.
+//! - Concurrent IPC/RPC/notification fastpaths hold `KERNEL_RW.read_lock(hart)`
+//!   plus at most ONE per-object `TicketLock` (`EP_LOCKS[ep]`, `NOTIFY_LOCKS[n]`,
+//!   or `REPLY_LOCKS[r]`), and `SCHED_LOCK` when updating ready/running masks.
 #![allow(static_mut_refs)]
 
 pub mod capability;
@@ -25,7 +24,9 @@ pub use task::*;
 
 use crate::arch::{self, TrapFrame, EMPTY_FRAME};
 use crate::memory::*;
+use crate::sync::TicketLock;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(aista_fault_suite)]
 pub(crate) static INJECT_FAULT_SITE: core::sync::atomic::AtomicUsize =
@@ -36,12 +37,7 @@ pub(crate) static INJECT_FAULT_SITE: core::sync::atomic::AtomicUsize =
 #[cfg(aista_fault_suite)]
 pub(crate) fn take_injected_fault(site: usize) -> bool {
     INJECT_FAULT_SITE
-        .compare_exchange(
-            site,
-            0,
-            core::sync::atomic::Ordering::SeqCst,
-            core::sync::atomic::Ordering::Relaxed,
-        )
+        .compare_exchange(site, 0, Ordering::SeqCst, Ordering::Relaxed)
         .is_ok()
 }
 
@@ -68,6 +64,18 @@ pub const KIND_MMIO: u8 = 8;
 
 pub const AUTHORITY_GEN: u16 = 1;
 
+/// Outcome of a concurrent read-side fastpath syscall.
+pub enum FastResult {
+    /// Syscall finished on `cur` (still `Running`); write `sepc += 4` and `a0 = rc`.
+    Return(isize),
+    /// `cur` blocked (`sepc += 4` saved) and directly handed off this hart to `next`.
+    Handoff(usize),
+    /// `cur` blocked or yielded (`sepc += 4` saved) and detached from this hart.
+    Reschedule,
+    /// Rare/fault/lifecycle case: drop `read_lock` and dispatch under `write_lock`.
+    Fallback,
+}
+
 #[derive(Clone, Copy)]
 pub struct Cap {
     pub kind: u8,
@@ -93,8 +101,6 @@ pub const EMPTY_CAP: Cap = Cap {
 
 pub(crate) const NO_PARENT: (u16, u16, u32) = (NO_OBJ, 0, 0);
 
-/// Capability in transit. The message owns one object reference for each
-/// entry; entries never appear in user-visible message bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TransferredCap {
     pub kind: u8,
@@ -112,7 +118,6 @@ pub const EMPTY_XFER: TransferredCap = TransferredCap {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Message {
     pub bytes: [u8; aista_abi::MESSAGE_SIZE],
-    /// Internal one-shot reply object carried only by SYS_CALL messages.
     pub reply: u16,
     pub caps_count: u8,
     pub caps: [TransferredCap; MAX_MSG_CAPS],
@@ -151,14 +156,9 @@ pub struct Task {
     pub wait_msg: Message,
     pub exit_status: u64,
     pub kill_pending: bool,
-    /// Bit mask used only while BlockedNotify. Signal consumes only the
-    /// intersection of this mask with the notification's pending word.
     pub wait_mask: u64,
-    /// Capability slot reserved by a receiver waiting via SYS_RECV_REPLY.
     pub recv_reply_slot: u16,
-    /// Fixed-priority policy weight, 0..=7. Ignored by round-robin policy.
     pub priority: u8,
-    /// Allowed physical hart bitmask; 0 means any online hart.
     pub affinity: u8,
 }
 
@@ -234,8 +234,6 @@ pub struct AddressSpace {
     pub gen: u16,
     pub refs: u16,
     pub root: usize,
-    /// Number of live TCBs executing in this address space. Multiple tasks
-    /// may share one tree; the last detach drops the final TCB reference.
     pub attached: u16,
 }
 pub const EMPTY_AS: AddressSpace = AddressSpace {
@@ -291,6 +289,14 @@ pub static mut REPLIES: [Reply; MAX_REPLIES] = [EMPTY_REPLY; MAX_REPLIES];
 pub static mut MMIOS: [Mmio; MAX_MMIO] = [EMPTY_MMIO; MAX_MMIO];
 pub static mut CAP_STAMPS: [[u32; MAX_CAPS]; MAX_TASKS] = [[0; MAX_CAPS]; MAX_TASKS];
 
+/// Per-object locks used during concurrent read-side IPC/notification fastpaths.
+const NEW_LOCK: TicketLock = TicketLock::new();
+pub(crate) static EP_LOCKS: [TicketLock; MAX_ENDPOINTS] = [NEW_LOCK; MAX_ENDPOINTS];
+pub(crate) static NOTIFY_LOCKS: [TicketLock; MAX_NOTIFICATIONS] = [NEW_LOCK; MAX_NOTIFICATIONS];
+pub(crate) static REPLY_LOCKS: [TicketLock; MAX_REPLIES] = [NEW_LOCK; MAX_REPLIES];
+/// Lock-free allocation bitmap for Reply slots (`MAX_REPLIES <= 64`).
+pub(crate) static REPLY_USED_MASK: AtomicU64 = AtomicU64::new(0);
+
 pub static mut STATS_EXITED: usize = 0;
 pub static mut STATS_FAULTED: usize = 0;
 pub static mut STATS_KILLED: usize = 0;
@@ -338,7 +344,6 @@ pub unsafe fn mmio_ptr(idx: usize) -> *mut Mmio {
     (addr_of_mut!(MMIOS) as *mut Mmio).add(idx)
 }
 
-/// Root page table of a live task's private address space.
 #[inline]
 pub unsafe fn task_root(idx: usize) -> Option<usize> {
     let ai = (*task_ptr(idx)).as_idx;
@@ -352,10 +357,6 @@ pub unsafe fn task_root(idx: usize) -> Option<usize> {
         None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Intrusive per-object wait queues (a task waits on at most one object).
-// ---------------------------------------------------------------------------
 
 pub(crate) unsafe fn wq_push(q: *mut WaitQueue, task: usize) {
     let t = &mut *task_ptr(task);
@@ -393,7 +394,7 @@ pub(crate) unsafe fn wq_remove(q: *mut WaitQueue, task: usize) {
     let prev = t.wait_prev;
     let next = t.wait_next;
     if (*q).head != task as u16 && prev == NO_OBJ {
-        return; // not linked
+        return;
     }
     if prev == NO_OBJ {
         (*q).head = next;
@@ -408,11 +409,6 @@ pub(crate) unsafe fn wq_remove(q: *mut WaitQueue, task: usize) {
     t.wait_next = NO_OBJ;
     t.wait_prev = NO_OBJ;
 }
-
-// ---------------------------------------------------------------------------
-// Object reference counting. Each live cap owns one reference. Tasks also
-// have one scheduler reference; blocked waiters own a wait reference.
-// ---------------------------------------------------------------------------
 
 pub unsafe fn obj_ref_inc(kind: u8, idx: usize) {
     match kind {
@@ -520,8 +516,6 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 a.gen = next_gen16(a.gen);
                 a.root = 0;
                 if root != 0 {
-                    // Never free a page-table tree while this hart's satp still
-                    // references it: switch to the permanent kernel root first.
                     if current_satp_root() == root {
                         switch_address_space(kernel_root());
                     }

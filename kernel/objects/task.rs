@@ -58,6 +58,7 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
         t.wait_next = NO_OBJ;
         t.wait_prev = NO_OBJ;
     }
+    crate::sched_clear_task(idx, arch::current_hart());
 
     // Wake every task blocked in SYS_TASK_WAIT on this TCB.
     for w in 0..MAX_TASKS {
@@ -73,9 +74,8 @@ pub unsafe fn finish_task_locked(idx: usize, status: u64, kind: FinishKind) {
             .map(|r| copy_to_user(r, ptr, &data).is_ok())
             .unwrap_or(false);
         if ok {
-            let t = &mut *task_ptr(w);
-            t.state = TaskState::Ready;
-            t.frame.regs[10] = 0;
+            (*task_ptr(w)).frame.regs[10] = 0;
+            crate::sched_mark_ready(w, arch::current_hart());
         } else {
             let t = &mut *task_ptr(w);
             t.state = TaskState::Running;
@@ -185,9 +185,8 @@ pub(crate) unsafe fn sys_exit(cur: usize, code: usize) -> isize {
 }
 
 pub(crate) unsafe fn sys_yield(cur: usize) -> isize {
-    let t = &mut *task_ptr(cur);
-    if t.state == TaskState::Running {
-        t.state = TaskState::Ready;
+    if (*task_ptr(cur)).state == TaskState::Running {
+        crate::sched_mark_ready(cur, arch::current_hart());
     }
     0
 }
@@ -278,10 +277,11 @@ pub(crate) unsafe fn sys_task_start(cur: usize, handle: usize) -> isize {
         Ok(c) => c,
         Err(e) => return e,
     };
-    let t = &mut *task_ptr(cap.idx as usize);
-    match t.state {
+    let idx = cap.idx as usize;
+    let state = (*task_ptr(idx)).state;
+    match state {
         TaskState::Created => {
-            t.state = TaskState::Ready;
+            crate::sched_mark_ready(idx, arch::current_hart());
             0
         }
         TaskState::Unused => ERR_BADF,

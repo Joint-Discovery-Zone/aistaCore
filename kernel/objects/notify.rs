@@ -1,10 +1,153 @@
-//! 64-bit masked notifications and PLIC hardware interrupt delegation.
+//! 64-bit masked notifications, concurrent notification fastpaths,
+//! and PLIC hardware interrupt delegation.
 
 use super::*;
 use crate::arch::{self, ConsoleGuard};
 use crate::memory::*;
 use aista_abi::*;
 use core::ptr::addr_of_mut;
+
+// ---------------------------------------------------------------------------
+// Concurrent read-side notification fastpaths (KERNEL_RW.read_lock + NOTIFY_LOCKS[n]).
+// ---------------------------------------------------------------------------
+
+pub(crate) unsafe fn fast_sys_notify_signal(
+    cur: usize,
+    hart: usize,
+    handle: usize,
+    bits: usize,
+) -> FastResult {
+    let cap = match lookup_rights(cur, handle, KIND_NOTIFICATION, RIGHT_NOTIFY as u32) {
+        Ok(c) => c,
+        Err(e) => return FastResult::Return(e),
+    };
+    if bits == 0 {
+        return FastResult::Return(ERR_INVAL);
+    }
+    let nidx = cap.idx as usize;
+    NOTIFY_LOCKS[nidx].acquire(hart);
+    let candidate_word = (*notification_ptr(nidx)).word | (bits as u64);
+    // Pre-validate every waiter that could match so a faulting waiter cleanly
+    // falls back to the write_lock slowpath without partially mutating state.
+    let mut cursor = (*notification_ptr(nidx)).wait_q.head;
+    while cursor != NO_OBJ {
+        let w = cursor as usize;
+        let t = &*task_ptr(w);
+        if t.wait_mask & candidate_word != 0 {
+            let ptr = match t.state {
+                TaskState::BlockedNotify { ptr, .. } => ptr,
+                _ => panic!("notif waiter with bad state"),
+            };
+            let ok = task_root(w)
+                .map(|r| user_range_ok(r, ptr, 8, true))
+                .unwrap_or(false);
+            if !ok {
+                NOTIFY_LOCKS[nidx].release();
+                return FastResult::Fallback;
+            }
+        }
+        cursor = t.wait_next;
+    }
+
+    (*notification_ptr(nidx)).word = candidate_word;
+    let mut woken = [NO_OBJ; MAX_TASKS];
+    let mut woken_count = 0usize;
+    loop {
+        let word = (*notification_ptr(nidx)).word;
+        let mut c = (*notification_ptr(nidx)).wait_q.head;
+        let mut selected = NO_OBJ;
+        while c != NO_OBJ {
+            let t = &*task_ptr(c as usize);
+            if t.wait_mask & word != 0 {
+                selected = c;
+                break;
+            }
+            c = t.wait_next;
+        }
+        if selected == NO_OBJ {
+            break;
+        }
+        let w = selected as usize;
+        let ptr = match (*task_ptr(w)).state {
+            TaskState::BlockedNotify { ptr, .. } => ptr,
+            _ => panic!("notif waiter with bad state"),
+        };
+        let matched = word & (*task_ptr(w)).wait_mask;
+        let data = matched.to_ne_bytes();
+        wq_remove(addr_of_mut!((*notification_ptr(nidx)).wait_q), w);
+        (*task_ptr(w)).wait_mask = 0;
+        let r = task_root(w).unwrap();
+        let _ = copy_to_user(r, ptr, &data);
+        (*notification_ptr(nidx)).refs -= 1;
+        (*notification_ptr(nidx)).word &= !matched;
+        (*task_ptr(w)).frame.regs[10] = 0;
+        woken[woken_count] = w as u16;
+        woken_count += 1;
+    }
+    NOTIFY_LOCKS[nidx].release();
+    for i in 0..woken_count {
+        crate::sched_mark_ready(woken[i] as usize, hart);
+    }
+    FastResult::Return(0)
+}
+
+pub(crate) unsafe fn fast_sys_notify_wait(
+    cur: usize,
+    hart: usize,
+    handle: usize,
+    ptr: usize,
+    mask: u64,
+    flags: usize,
+) -> FastResult {
+    if mask == 0 || flags > 1 {
+        return FastResult::Return(ERR_INVAL);
+    }
+    let cap = match lookup_rights(cur, handle, KIND_NOTIFICATION, RIGHT_WAIT as u32) {
+        Ok(c) => c,
+        Err(e) => return FastResult::Return(e),
+    };
+    let Some(root) = task_root(cur) else {
+        return FastResult::Return(ERR_FAULT);
+    };
+    if !user_range_ok(root, ptr, 8, true) {
+        return FastResult::Return(ERR_FAULT);
+    }
+    let n = cap.idx as usize;
+    NOTIFY_LOCKS[n].acquire(hart);
+    let word = (*notification_ptr(n)).word & mask;
+    if word != 0 {
+        let data = word.to_ne_bytes();
+        if copy_to_user(root, ptr, &data).is_err() {
+            NOTIFY_LOCKS[n].release();
+            return FastResult::Return(ERR_FAULT);
+        }
+        (*notification_ptr(n)).word &= !word;
+        NOTIFY_LOCKS[n].release();
+        return FastResult::Return(0);
+    }
+    if flags == 1 {
+        NOTIFY_LOCKS[n].release();
+        return FastResult::Return(ERR_AGAIN);
+    }
+    {
+        let t = &mut *task_ptr(cur);
+        t.frame.sepc = t.frame.sepc.wrapping_add(4);
+        t.state = TaskState::BlockedNotify {
+            notif: n as u16,
+            ptr,
+        };
+        t.wait_mask = mask;
+    }
+    wq_push(addr_of_mut!((*notification_ptr(n)).wait_q), cur);
+    (*notification_ptr(n)).refs += 1;
+    crate::sched_park_current(hart, cur);
+    NOTIFY_LOCKS[n].release();
+    FastResult::Reschedule
+}
+
+// ---------------------------------------------------------------------------
+// Write-lock IRQ handling and notification management.
+// ---------------------------------------------------------------------------
 
 pub unsafe fn handle_external_irq_locked(hart: usize) {
     let irq = arch::plic_claim(hart);
@@ -31,8 +174,6 @@ pub unsafe fn handle_external_irq_locked(hart: usize) {
     }
 }
 
-/// True when a sleeping task is waiting for a notification bound to a PLIC
-/// interrupt source. Such a system is asleep waiting on hardware, not deadlocked.
 pub unsafe fn external_wake_possible_locked() -> bool {
     for i in 0..MAX_NOTIFICATIONS {
         let n = &*notification_ptr(i);
@@ -47,6 +188,7 @@ pub(crate) unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
     if bits == 0 {
         return;
     }
+    let hart = arch::current_hart();
     (*notification_ptr(nidx)).word |= bits;
     loop {
         let word = (*notification_ptr(nidx)).word;
@@ -77,9 +219,8 @@ pub(crate) unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
             .unwrap_or(false);
         obj_ref_dec(KIND_NOTIFICATION, nidx);
         if ok {
-            let t = &mut *task_ptr(w);
-            t.state = TaskState::Ready;
-            t.frame.regs[10] = 0;
+            (*task_ptr(w)).frame.regs[10] = 0;
+            crate::sched_mark_ready(w, hart);
             (*notification_ptr(nidx)).word &= !matched;
         } else {
             let t = &mut *task_ptr(w);
