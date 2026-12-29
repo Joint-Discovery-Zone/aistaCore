@@ -111,7 +111,7 @@ pub(crate) unsafe fn promote_sender_locked(ep: usize, hart: usize) {
     e.refs -= 1;
 }
 
-unsafe fn alloc_endpoint_object() -> Result<usize, isize> {
+pub(crate) unsafe fn alloc_endpoint_object_backed(slab_ppn: u16) -> Result<usize, isize> {
     let mut free = None;
     for i in 0..MAX_ENDPOINTS {
         if !(*endpoint_ptr(i)).used {
@@ -130,7 +130,12 @@ unsafe fn alloc_endpoint_object() -> Result<usize, isize> {
     e.msgs = [EMPTY_MSG; MSG_DEPTH];
     e.send_q = EMPTY_WAIT_QUEUE;
     e.recv_q = EMPTY_WAIT_QUEUE;
+    e.slab_ppn = slab_ppn;
     Ok(ep)
+}
+
+unsafe fn alloc_endpoint_object() -> Result<usize, isize> {
+    alloc_endpoint_object_backed(NO_OBJ)
 }
 
 // ---------------------------------------------------------------------------

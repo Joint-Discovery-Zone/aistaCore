@@ -145,6 +145,29 @@ impl Cap {
         }
     }
 
+    pub fn send_caps2(
+        c0: Cap,
+        c1: Cap,
+        sender: &Sender,
+        message: &Message,
+    ) -> core::result::Result<(), (Error, Cap, Cap)> {
+        let handles = [c0.raw as u64, c1.raw as u64];
+        let rc = raw(
+            SYS_CAP_SEND_TAGGED,
+            sender.cap.raw,
+            message.as_ptr(),
+            handles.as_ptr() as usize,
+            2,
+        );
+        if rc == 0 {
+            core::mem::forget(c0);
+            core::mem::forget(c1);
+            Ok(())
+        } else {
+            Err((Error::from_rc(rc), c0, c1))
+        }
+    }
+
     pub fn derive(&self, rights: usize) -> Result<Cap> {
         let rc = raw(SYS_DERIVE, self.raw, rights, 0, 0);
         if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(Cap::from_raw(rc as usize)) }
@@ -237,6 +260,33 @@ impl Receiver {
             Err(Error::from_rc(rc))
         }
     }
+
+    /// Receive a FIFO message carrying exactly two transferred capabilities.
+    pub fn receive_caps2(&self, message: &mut Message, s0: usize, s1: usize) -> Result<(Cap, Cap)> {
+        let wanted = [s0 as u16, s1 as u16];
+        let rc = raw(
+            SYS_RECV_CAPS,
+            self.cap.raw,
+            message.as_mut_ptr(),
+            wanted.as_ptr() as usize,
+            2,
+        );
+        if rc == 2 {
+            let h0 = raw(SYS_CAP_RESOLVE, s0, 0, 0, 0);
+            let h1 = raw(SYS_CAP_RESOLVE, s1, 0, 0, 0);
+            if h0 < 0 {
+                return Err(Error::from_rc(h0));
+            }
+            if h1 < 0 {
+                return Err(Error::from_rc(h1));
+            }
+            Ok((Cap::from_raw(h0 as usize), Cap::from_raw(h1 as usize)))
+        } else if rc >= 0 {
+            Err(Error::Invalid)
+        } else {
+            Err(Error::from_rc(rc))
+        }
+    }
 }
 
 /// Snapshot fixed-pool occupancy without taking a capability.
@@ -244,6 +294,36 @@ impl Receiver {
 pub fn accounting_snapshot() -> Result<u64> {
     let rc = raw(SYS_ACCOUNTING, 0, 0, 0, 0);
     if rc < 0 { Err(Error::from_rc(rc)) } else { Ok(rc as u64) }
+}
+
+/// Read the complete structured kernel resource & memory accounting snapshot.
+pub fn accounting_info() -> Result<AccountingInfo> {
+    let mut info = AccountingInfo {
+        abi_version: 0,
+        tasks_used: 0,
+        tasks_max: 0,
+        endpoints_used: 0,
+        notifications_used: 0,
+        as_used: 0,
+        replies_used: 0,
+        mmios_used: 0,
+        untyped_used: 0,
+        arena_pages_used: 0,
+        arena_pages_total: 0,
+        user_frames_used: 0,
+        pt_pages_used: 0,
+        banked_frames: 0,
+        untyped_pages_reserved: 0,
+        kernel_static_bytes: 0,
+    };
+    let rc = raw(
+        SYS_ACCOUNTING_INFO,
+        &mut info as *mut AccountingInfo as usize,
+        ACCOUNTING_INFO_SIZE,
+        0,
+        0,
+    );
+    result(rc).map(|_| info)
 }
 
 /// Read the kernel-exposed monotonic virtual timebase. This is a read-only
@@ -330,6 +410,10 @@ pub struct Notification {
 impl Notification {
     pub const fn from_cap(cap: Cap) -> Notification {
         Notification { cap }
+    }
+
+    pub fn derive(&self, rights: usize) -> Result<Cap> {
+        self.cap.derive(rights)
     }
 
     pub fn signal(&self, bits: u64) -> Result<()> {
@@ -436,6 +520,170 @@ pub mod mem {
 
         pub fn close(self) {
             self.cap.close();
+        }
+
+        pub fn into_cap(self) -> Cap {
+            self.cap
+        }
+    }
+}
+
+/// User-supplied Untyped memory capability wrapper (`KIND_UNTYPED`).
+pub mod untyped {
+    use super::*;
+
+    pub struct Untyped {
+        cap: Cap,
+    }
+
+    impl Untyped {
+        pub fn create(auth: &Cap, pages: usize) -> Result<Untyped> {
+            let rc = raw(SYS_UNTYPED_CREATE, auth.raw(), pages, 0, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(Untyped { cap: Cap::from_raw(rc as usize) })
+            }
+        }
+
+        pub const fn from_cap(cap: Cap) -> Untyped {
+            Untyped { cap }
+        }
+
+        pub fn split(&self, pages: usize) -> Result<Untyped> {
+            let rc = raw(SYS_UNTYPED_RETYPE, self.cap.raw(), OBJ_UNTYPED, pages, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(Untyped { cap: Cap::from_raw(rc as usize) })
+            }
+        }
+
+        pub fn retype_frame(&self) -> Result<mem::Frame> {
+            let rc = raw(SYS_UNTYPED_RETYPE, self.cap.raw(), OBJ_FRAME, 0, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(mem::Frame::from_cap(Cap::from_raw(rc as usize)))
+            }
+        }
+
+        pub fn retype_endpoint(&self) -> Result<Cap> {
+            let rc = raw(SYS_UNTYPED_RETYPE, self.cap.raw(), OBJ_ENDPOINT, 0, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(Cap::from_raw(rc as usize))
+            }
+        }
+
+        pub fn retype_notification(&self) -> Result<Notification> {
+            let rc = raw(SYS_UNTYPED_RETYPE, self.cap.raw(), OBJ_NOTIFICATION, 0, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(Notification::from_cap(Cap::from_raw(rc as usize)))
+            }
+        }
+
+        pub fn retype_address_space(&self) -> Result<mem::AddressSpace> {
+            let rc = raw(SYS_UNTYPED_RETYPE, self.cap.raw(), OBJ_AS, 0, 0);
+            if rc < 0 {
+                Err(Error::from_rc(rc))
+            } else {
+                Ok(mem::AddressSpace::from_cap(Cap::from_raw(rc as usize)))
+            }
+        }
+
+        pub fn revoke_children(&self) -> Result<()> {
+            result(raw(SYS_REVOKE, self.cap.raw(), 0, 0, 0))
+        }
+
+        pub fn close(self) {
+            self.cap.close();
+        }
+    }
+}
+
+/// Lock-free SPSC multi-frame zero-copy shared ring buffer built purely in
+/// user mode on top of `Frame` mappings and a `Notification` doorbell.
+pub mod ring {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    pub const RING_MAGIC: u64 = 0x5249_4e47_5631_0001;
+    pub const RING_SLOTS: usize = 4;
+    pub const SLOT_BYTES: usize = 4096;
+    pub const DOORBELL_DATA: u64 = 1 << 0;
+    pub const DOORBELL_SPACE: u64 = 1 << 1;
+
+    #[repr(C)]
+    pub struct SlotMeta {
+        pub len: u32,
+        pub checksum: u32,
+        pub seq: u64,
+    }
+
+    #[repr(C)]
+    pub struct RingControl {
+        pub magic: u64,
+        pub slots: u64,
+        pub head: AtomicU64,
+        pub tail: AtomicU64,
+        pub meta: [SlotMeta; RING_SLOTS],
+    }
+
+    impl RingControl {
+        /// Initialize the shared ring control page (producer side before sharing).
+        pub unsafe fn init(ptr: *mut RingControl) {
+            core::ptr::write_volatile(&mut (*ptr).magic, RING_MAGIC);
+            core::ptr::write_volatile(&mut (*ptr).slots, RING_SLOTS as u64);
+            (*ptr).head.store(0, Ordering::Relaxed);
+            (*ptr).tail.store(0, Ordering::Release);
+        }
+
+        /// Try to claim the next writable slot index `(seq, slot_idx)`.
+        pub fn try_produce_slot(&self) -> Option<(u64, usize)> {
+            let head = self.head.load(Ordering::Relaxed);
+            let tail = self.tail.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) >= RING_SLOTS as u64 {
+                return None;
+            }
+            Some((head, (head as usize) % RING_SLOTS))
+        }
+
+        /// Publish the filled slot `seq` to the consumer with Release ordering.
+        pub fn commit_produce(&self, seq: u64, len: u32, checksum: u32) {
+            let idx = (seq as usize) % RING_SLOTS;
+            unsafe {
+                let m = (&self.meta[idx] as *const SlotMeta) as *mut SlotMeta;
+                core::ptr::write_volatile(&mut (*m).len, len);
+                core::ptr::write_volatile(&mut (*m).checksum, checksum);
+                core::ptr::write_volatile(&mut (*m).seq, seq);
+            }
+            self.head.store(seq.wrapping_add(1), Ordering::Release);
+        }
+
+        /// Try to observe the next readable slot `(seq, slot_idx, len, checksum)`.
+        pub fn try_consume_slot(&self) -> Option<(u64, usize, u32, u32)> {
+            let tail = self.tail.load(Ordering::Relaxed);
+            let head = self.head.load(Ordering::Acquire);
+            if head == tail {
+                return None;
+            }
+            let idx = (tail as usize) % RING_SLOTS;
+            let (len, checksum) = unsafe {
+                let m = &self.meta[idx] as *const SlotMeta;
+                (
+                    core::ptr::read_volatile(&(*m).len),
+                    core::ptr::read_volatile(&(*m).checksum),
+                )
+            };
+            Some((tail, idx, len, checksum))
+        }
+
+        /// Release consumed slot `seq` back to the producer with Release ordering.
+        pub fn commit_consume(&self, seq: u64) {
+            self.tail.store(seq.wrapping_add(1), Ordering::Release);
         }
     }
 }

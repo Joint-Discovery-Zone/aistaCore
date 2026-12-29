@@ -46,6 +46,63 @@ pub(crate) unsafe fn sys_accounting(
         | (a_byte << 40)) as isize
 }
 
+pub(crate) unsafe fn sys_accounting_info(cur: usize, out_ptr: usize, len: usize) -> isize {
+    if len != ACCOUNTING_INFO_SIZE {
+        return ERR_INVAL;
+    }
+    let Some(root) = task_root(cur) else {
+        return ERR_FAULT;
+    };
+    let mut tasks = 0u64;
+    for t in TASKS.iter() {
+        if !matches!(t.state, TaskState::Unused) {
+            tasks += 1;
+        }
+    }
+    let endpoints = ENDPOINTS.iter().filter(|e| e.used).count() as u64;
+    let notifications = NOTIFICATIONS.iter().filter(|n| n.used).count() as u64;
+    let spaces = ADDRESS_SPACES.iter().filter(|a| a.used).count() as u64;
+    let replies = REPLIES.iter().filter(|r| r.used).count() as u64;
+    let mmios = MMIOS.iter().filter(|m| m.used).count() as u64;
+    let untypeds = UNTYPEDS.iter().filter(|u| u.used).count() as u64;
+    let mut frames = 0u64;
+    let mut arena = 0u64;
+    for i in 0..ARENA_PAGES {
+        if PAGE_USED[i] {
+            arena += 1;
+            if PAGE_IS_FRAME[i] {
+                frames += 1;
+            }
+        }
+    }
+    let info = AccountingInfo {
+        abi_version: ABI_VERSION as u64,
+        tasks_used: tasks,
+        tasks_max: MAX_TASKS as u64,
+        endpoints_used: endpoints,
+        notifications_used: notifications,
+        as_used: spaces,
+        replies_used: replies,
+        mmios_used: mmios,
+        untyped_used: untypeds,
+        arena_pages_used: arena,
+        arena_pages_total: ARENA_PAGES as u64,
+        user_frames_used: frames,
+        pt_pages_used: PT_PAGES_USED as u64,
+        banked_frames: banked_frame_count() as u64,
+        untyped_pages_reserved: untyped_pages_reserved() as u64,
+        kernel_static_bytes: (arch::hart_stacks_total_bytes() + object_pools_static_bytes()) as u64,
+    };
+    let bytes = core::slice::from_raw_parts(
+        (&info as *const AccountingInfo) as *const u8,
+        ACCOUNTING_INFO_SIZE,
+    );
+    if copy_to_user(root, out_ptr, bytes).is_err() {
+        return ERR_FAULT;
+    }
+    0
+}
+
 /// Dispatch a syscall. Called with exclusive kernel state lock held;
 /// `cur` is Running on `hart`.
 pub unsafe fn sys_dispatch(
@@ -108,6 +165,9 @@ pub unsafe fn sys_dispatch(
         SYS_SCHED_POLICY => sys_sched_policy(cur, a0, a1),
         SYS_TASK_PRIORITY => sys_task_priority(cur, a0, a1),
         SYS_ACCOUNTING => sys_accounting(a0, a1, a2, a3, a4),
+        SYS_UNTYPED_CREATE => sys_untyped_create(cur, a0, a1),
+        SYS_UNTYPED_RETYPE => sys_untyped_retype(cur, a0, a1, a2),
+        SYS_ACCOUNTING_INFO => sys_accounting_info(cur, a0, a1),
         #[cfg(aista_fault_suite)]
         SYS_TEST_FAULT if a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 => {
             // site 0 maps to 1 (RECV_REPLY copy fault) for backward compatibility.

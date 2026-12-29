@@ -14,6 +14,7 @@ pub mod notify;
 pub mod space;
 pub mod syscall;
 pub mod task;
+pub mod untyped;
 
 pub(crate) use capability::*;
 pub(crate) use ipc::*;
@@ -21,12 +22,13 @@ pub use notify::*;
 pub use space::*;
 pub use syscall::*;
 pub use task::*;
+pub(crate) use untyped::*;
 
 use crate::arch::{self, TrapFrame, EMPTY_FRAME};
 use crate::memory::*;
 use crate::sync::TicketLock;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 
 #[cfg(aista_fault_suite)]
 pub(crate) static INJECT_FAULT_SITE: core::sync::atomic::AtomicUsize =
@@ -37,7 +39,12 @@ pub(crate) static INJECT_FAULT_SITE: core::sync::atomic::AtomicUsize =
 #[cfg(aista_fault_suite)]
 pub(crate) fn take_injected_fault(site: usize) -> bool {
     INJECT_FAULT_SITE
-        .compare_exchange(site, 0, Ordering::SeqCst, Ordering::Relaxed)
+        .compare_exchange(
+            site,
+            0,
+            core::sync::atomic::Ordering::SeqCst,
+            core::sync::atomic::Ordering::Relaxed,
+        )
         .is_ok()
 }
 
@@ -48,6 +55,7 @@ pub const MAX_NOTIFICATIONS: usize = 48;
 pub const MAX_AS: usize = 32;
 pub const MAX_REPLIES: usize = 48;
 pub const MAX_MMIO: usize = 16;
+pub const MAX_UNTYPED: usize = 32;
 pub const MSG_DEPTH: usize = 2;
 pub const MAX_MSG_CAPS: usize = 2;
 pub const NO_OBJ: u16 = u16::MAX;
@@ -61,6 +69,7 @@ pub const KIND_TASK: u8 = 5;
 pub const KIND_FRAME: u8 = 6;
 pub const KIND_REPLY: u8 = 7;
 pub const KIND_MMIO: u8 = 8;
+pub const KIND_UNTYPED: u8 = 9;
 
 pub const AUTHORITY_GEN: u16 = 1;
 
@@ -199,6 +208,7 @@ pub struct Endpoint {
     pub msgs: [Message; MSG_DEPTH],
     pub send_q: WaitQueue,
     pub recv_q: WaitQueue,
+    pub slab_ppn: u16,
 }
 pub const EMPTY_ENDPOINT: Endpoint = Endpoint {
     used: false,
@@ -208,6 +218,7 @@ pub const EMPTY_ENDPOINT: Endpoint = Endpoint {
     msgs: [EMPTY_MSG; MSG_DEPTH],
     send_q: EMPTY_WAIT_QUEUE,
     recv_q: EMPTY_WAIT_QUEUE,
+    slab_ppn: NO_OBJ,
 };
 
 #[derive(Clone, Copy)]
@@ -218,6 +229,7 @@ pub struct Notification {
     pub word: u64,
     pub wait_q: WaitQueue,
     pub irq: u16,
+    pub slab_ppn: u16,
 }
 pub const EMPTY_NOTIFICATION: Notification = Notification {
     used: false,
@@ -226,6 +238,7 @@ pub const EMPTY_NOTIFICATION: Notification = Notification {
     word: 0,
     wait_q: EMPTY_WAIT_QUEUE,
     irq: NO_IRQ,
+    slab_ppn: NO_OBJ,
 };
 
 #[derive(Clone, Copy)]
@@ -280,6 +293,32 @@ pub const EMPTY_MMIO: Mmio = Mmio {
     pages: 0,
 };
 
+#[derive(Clone, Copy)]
+pub struct Untyped {
+    pub used: bool,
+    pub gen: u16,
+    pub refs: u16,
+    pub base_ppn: u16,
+    pub total_pages: u16,
+    pub cursor: u16,
+    pub ep_slab_ppn: u16,
+    pub ep_slab_rem: u8,
+    pub notif_slab_ppn: u16,
+    pub notif_slab_rem: u8,
+}
+pub const EMPTY_UNTYPED: Untyped = Untyped {
+    used: false,
+    gen: 0,
+    refs: 0,
+    base_ppn: 0,
+    total_pages: 0,
+    cursor: 0,
+    ep_slab_ppn: NO_OBJ,
+    ep_slab_rem: 0,
+    notif_slab_ppn: NO_OBJ,
+    notif_slab_rem: 0,
+};
+
 pub static mut TASKS: [Task; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
 pub static mut ENDPOINTS: [Endpoint; MAX_ENDPOINTS] = [EMPTY_ENDPOINT; MAX_ENDPOINTS];
 pub static mut NOTIFICATIONS: [Notification; MAX_NOTIFICATIONS] =
@@ -287,6 +326,7 @@ pub static mut NOTIFICATIONS: [Notification; MAX_NOTIFICATIONS] =
 pub static mut ADDRESS_SPACES: [AddressSpace; MAX_AS] = [EMPTY_AS; MAX_AS];
 pub static mut REPLIES: [Reply; MAX_REPLIES] = [EMPTY_REPLY; MAX_REPLIES];
 pub static mut MMIOS: [Mmio; MAX_MMIO] = [EMPTY_MMIO; MAX_MMIO];
+pub static mut UNTYPEDS: [Untyped; MAX_UNTYPED] = [EMPTY_UNTYPED; MAX_UNTYPED];
 pub static mut CAP_STAMPS: [[u32; MAX_CAPS]; MAX_TASKS] = [[0; MAX_CAPS]; MAX_TASKS];
 
 /// Per-object locks used during concurrent read-side IPC/notification fastpaths.
@@ -342,6 +382,21 @@ pub unsafe fn reply_ptr(idx: usize) -> *mut Reply {
 #[inline]
 pub unsafe fn mmio_ptr(idx: usize) -> *mut Mmio {
     (addr_of_mut!(MMIOS) as *mut Mmio).add(idx)
+}
+#[inline]
+pub unsafe fn untyped_ptr(idx: usize) -> *mut Untyped {
+    (addr_of_mut!(UNTYPEDS) as *mut Untyped).add(idx)
+}
+
+pub fn object_pools_static_bytes() -> usize {
+    core::mem::size_of::<[Task; MAX_TASKS]>()
+        + core::mem::size_of::<[Endpoint; MAX_ENDPOINTS]>()
+        + core::mem::size_of::<[Notification; MAX_NOTIFICATIONS]>()
+        + core::mem::size_of::<[AddressSpace; MAX_AS]>()
+        + core::mem::size_of::<[Reply; MAX_REPLIES]>()
+        + core::mem::size_of::<[Mmio; MAX_MMIO]>()
+        + core::mem::size_of::<[Untyped; MAX_UNTYPED]>()
+        + core::mem::size_of::<[[u32; MAX_CAPS]; MAX_TASKS]>()
 }
 
 #[inline]
@@ -456,6 +511,15 @@ pub unsafe fn obj_ref_inc(kind: u8, idx: usize) {
             }
             (*mmio_ptr(idx)).refs = (*mmio_ptr(idx)).refs.checked_add(1).expect("mmio refs");
         }
+        KIND_UNTYPED => {
+            if idx >= MAX_UNTYPED || !(*untyped_ptr(idx)).used {
+                panic!("untyped ref_inc on free object");
+            }
+            (*untyped_ptr(idx)).refs = (*untyped_ptr(idx))
+                .refs
+                .checked_add(1)
+                .expect("untyped refs");
+        }
         _ => panic!("obj_ref_inc: bad kind"),
     }
 }
@@ -476,9 +540,14 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 for i in 0..(ep.count as usize) {
                     release_message_locked(&ep.msgs[i]);
                 }
+                let slab = ep.slab_ppn;
                 ep.used = false;
                 ep.gen = next_gen16(ep.gen);
                 ep.count = 0;
+                ep.slab_ppn = NO_OBJ;
+                if slab != NO_OBJ {
+                    slab_ref_dec(slab as usize);
+                }
             }
         }
         KIND_NOTIFICATION => {
@@ -492,12 +561,17 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                     panic!("notification finalized with waiters");
                 }
                 let irq = n.irq;
+                let slab = n.slab_ppn;
                 n.used = false;
                 n.gen = next_gen16(n.gen);
                 n.word = 0;
                 n.irq = NO_IRQ;
+                n.slab_ppn = NO_OBJ;
                 if irq != NO_IRQ {
                     arch::plic_set_enable_all(irq as usize, false);
+                }
+                if slab != NO_OBJ {
+                    slab_ref_dec(slab as usize);
                 }
             }
         }
@@ -565,6 +639,16 @@ pub unsafe fn obj_ref_dec(kind: u8, idx: usize) {
                 *m = EMPTY_MMIO;
             }
         }
+        KIND_UNTYPED => {
+            let u = &mut *untyped_ptr(idx);
+            if !u.used || u.refs == 0 {
+                panic!("untyped ref_dec underflow");
+            }
+            u.refs -= 1;
+            if u.refs == 0 {
+                finalize_untyped_locked(idx);
+            }
+        }
         _ => panic!("obj_ref_dec: bad kind"),
     }
 }
@@ -604,6 +688,10 @@ pub fn object_alive(cap: &Cap) -> bool {
             KIND_MMIO => {
                 let i = cap.idx as usize;
                 i < MAX_MMIO && (*mmio_ptr(i)).used && (*mmio_ptr(i)).gen == cap.gen
+            }
+            KIND_UNTYPED => {
+                let i = cap.idx as usize;
+                i < MAX_UNTYPED && (*untyped_ptr(i)).used && (*untyped_ptr(i)).gen == cap.gen
             }
             _ => false,
         }

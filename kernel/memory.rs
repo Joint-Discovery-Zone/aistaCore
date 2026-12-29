@@ -185,6 +185,63 @@ pub fn promote_raw_to_frame(ppn: usize) -> Option<u16> {
     }
 }
 
+/// Initialize an Untyped-carved backing slab page with explicit reference count.
+pub fn slab_page_init(ppn: usize, initial_refs: u16) {
+    unsafe {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || PAGE_IS_FRAME[ppn] {
+            panic!("slab_page_init: bad page");
+        }
+        PAGE_REFS[ppn] = initial_refs;
+    }
+}
+
+pub fn slab_ref_inc(ppn: usize) {
+    unsafe {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || PAGE_IS_FRAME[ppn] {
+            panic!("slab_ref_inc: bad page");
+        }
+        PAGE_REFS[ppn] = PAGE_REFS[ppn].checked_add(1).expect("slab refs overflow");
+    }
+}
+
+pub fn slab_ref_dec(ppn: usize) {
+    unsafe {
+        if ppn >= ARENA_PAGES || !PAGE_USED[ppn] || PAGE_IS_FRAME[ppn] || PAGE_REFS[ppn] == 0 {
+            panic!("slab_ref_dec: bad page");
+        }
+        PAGE_REFS[ppn] -= 1;
+        if PAGE_REFS[ppn] == 0 {
+            PAGE_USED[ppn] = false;
+        }
+    }
+}
+
+/// Build a user root page table from two pre-allocated raw pages supplied by
+/// an Untyped capability. `destroy_address_space` frees them via `free_pt_page`.
+pub fn create_user_root_with_pages(root_ppn: usize, l1_ppn: usize) -> usize {
+    unsafe {
+        if root_ppn >= ARENA_PAGES
+            || l1_ppn >= ARENA_PAGES
+            || !PAGE_USED[root_ppn]
+            || !PAGE_USED[l1_ppn]
+            || PAGE_IS_FRAME[root_ppn]
+            || PAGE_IS_FRAME[l1_ppn]
+        {
+            panic!("create_user_root_with_pages: bad pages");
+        }
+        zero_page(root_ppn);
+        zero_page(l1_ppn);
+        PT_PAGES_USED += 2;
+    }
+    let root = page_addr(root_ppn);
+    let l1 = page_addr(l1_ppn);
+    write_pte(l1, 96, PLIC_IDENTITY_PTE);
+    write_pte(l1, 97, PLIC_CONTEXT_PTE);
+    write_pte(root, 0, (((l1 >> 12) as u64) << 10) | PTE_V);
+    write_pte(root, 2, RAM_IDENTITY_PTE);
+    root
+}
+
 /// Transfer a sole frame reference into the kernel reuse bank. Fails when
 /// another cap or any mapping still aliases the physical page.
 pub fn bank_frame(ppn: usize) -> bool {

@@ -87,6 +87,7 @@ pub(crate) fn allowed_rights(kind: u8) -> Option<u32> {
         KIND_TASK => (RIGHT_TCTL | RIGHT_GRANT) as u32,
         KIND_FRAME => (PROT_READ | PROT_WRITE | PROT_EXEC | RIGHT_DONATE) as u32,
         KIND_MMIO => (PROT_READ | PROT_WRITE) as u32,
+        KIND_UNTYPED => (RIGHT_RETYPE | RIGHT_DONATE) as u32,
         // Reply capabilities are non-derivable and non-grantable.
         KIND_REPLY => 0,
         _ => return None,

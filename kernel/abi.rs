@@ -7,6 +7,9 @@
 #![no_std]
 #![allow(dead_code)]
 
+/// Frozen ABI v1.0.0 version identifier (`major << 16 | minor << 8 | patch`).
+pub const ABI_VERSION: usize = 0x0001_0000;
+
 /// Capability rights. A capability may only be derived with a subset of its
 /// rights, and every operation checks the rights it requires.
 pub const RIGHT_SEND: usize = 1 << 0;
@@ -28,6 +31,9 @@ pub const RIGHT_ALLOC_IPC: usize = 1 << 15;
 pub const RIGHT_ALLOC_IRQ: usize = 1 << 16;
 pub const RIGHT_DONATE: usize = 1 << 17;
 pub const RIGHT_ALLOC_MMIO: usize = 1 << 18;
+pub const RIGHT_RETYPE: usize = 1 << 19;
+pub const RIGHT_ALLOC_UNTYPED: usize = 1 << 20;
+pub const RIGHT_DMA: usize = 1 << 21;
 
 /// All administrative rights carried by the bootstrap authority capability.
 pub const RIGHT_AUTH_ALL: usize = RIGHT_ALLOC_AS
@@ -35,7 +41,16 @@ pub const RIGHT_AUTH_ALL: usize = RIGHT_ALLOC_AS
     | RIGHT_ALLOC_FRAME
     | RIGHT_ALLOC_IPC
     | RIGHT_ALLOC_IRQ
-    | RIGHT_ALLOC_MMIO;
+    | RIGHT_ALLOC_MMIO
+    | RIGHT_ALLOC_UNTYPED
+    | RIGHT_DMA;
+
+/// Public object kind identifiers accepted by `SYS_UNTYPED_RETYPE`.
+pub const OBJ_ENDPOINT: usize = 2;
+pub const OBJ_NOTIFICATION: usize = 3;
+pub const OBJ_AS: usize = 4;
+pub const OBJ_FRAME: usize = 6;
+pub const OBJ_UNTYPED: usize = 9;
 
 /// Page protection bits use the same numerical values as Frame rights.
 pub const PROT_READ: usize = RIGHT_READ;
@@ -116,6 +131,43 @@ pub const SYS_TASK_PRIORITY: usize = 44;
 /// Packed little-endian bytes: tasks, endpoints, notifications, address spaces,
 /// frames in use, arena pages in use, then zero padding.
 pub const SYS_ACCOUNTING: usize = 45;
+/// Create a user-managed Untyped memory capability owning `a1` contiguous
+/// physical pages (1..=64) using an authority with RIGHT_ALLOC_UNTYPED.
+pub const SYS_UNTYPED_CREATE: usize = 46;
+/// Retype pages from an Untyped capability (`a0`) carrying RIGHT_RETYPE into
+/// `a1` (`OBJ_FRAME`, `OBJ_UNTYPED`, `OBJ_ENDPOINT`, `OBJ_NOTIFICATION`, `OBJ_AS`);
+/// `a2` is sub-page count for `OBJ_UNTYPED` and must be 0 for other kinds.
+pub const SYS_UNTYPED_RETYPE: usize = 47;
+/// Copy full structured kernel memory & object accounting (`AccountingInfo`,
+/// 128 bytes) into verified user buffer `a0` with exact length `a1`.
+pub const SYS_ACCOUNTING_INFO: usize = 48;
+
+/// Structured full-kernel resource and memory accounting returned by
+/// `SYS_ACCOUNTING_INFO`. Covers every object pool, page table, user frame,
+/// donation bank, untyped reservation, and static kernel/hart-stack footprint.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountingInfo {
+    pub abi_version: u64,
+    pub tasks_used: u64,
+    pub tasks_max: u64,
+    pub endpoints_used: u64,
+    pub notifications_used: u64,
+    pub as_used: u64,
+    pub replies_used: u64,
+    pub mmios_used: u64,
+    pub untyped_used: u64,
+    pub arena_pages_used: u64,
+    pub arena_pages_total: u64,
+    pub user_frames_used: u64,
+    pub pt_pages_used: u64,
+    pub banked_frames: u64,
+    pub untyped_pages_reserved: u64,
+    pub kernel_static_bytes: u64,
+}
+
+pub const ACCOUNTING_INFO_SIZE: usize = core::mem::size_of::<AccountingInfo>();
+const _: () = assert!(ACCOUNTING_INFO_SIZE == 128);
 
 /// Error values returned as negative `isize` in a0.
 pub const ERR_PERM: isize = -1;

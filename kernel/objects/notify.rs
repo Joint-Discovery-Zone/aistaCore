@@ -230,7 +230,10 @@ pub(crate) unsafe fn notify_signal_locked(nidx: usize, bits: u64) {
     }
 }
 
-unsafe fn alloc_notification_object(irq: u16) -> Result<usize, isize> {
+pub(crate) unsafe fn alloc_notification_object_backed(
+    irq: u16,
+    slab_ppn: u16,
+) -> Result<usize, isize> {
     let mut free = None;
     for i in 0..MAX_NOTIFICATIONS {
         if !(*notification_ptr(i)).used {
@@ -248,7 +251,12 @@ unsafe fn alloc_notification_object(irq: u16) -> Result<usize, isize> {
     obj.word = 0;
     obj.wait_q = EMPTY_WAIT_QUEUE;
     obj.irq = irq;
+    obj.slab_ppn = slab_ppn;
     Ok(n)
+}
+
+unsafe fn alloc_notification_object(irq: u16) -> Result<usize, isize> {
+    alloc_notification_object_backed(irq, NO_OBJ)
 }
 
 pub(crate) unsafe fn sys_notify_create(cur: usize, auth_handle: usize) -> isize {

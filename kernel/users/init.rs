@@ -42,6 +42,9 @@ static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_se
 static KV_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_client.bin"));
 static BLOB_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_service.bin"));
 static BLOB_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/blob_client.bin"));
+static MEM_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/mem_service.bin"));
+static RING_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_service.bin"));
+static RING_CLIENT_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/ring_client.bin"));
 #[cfg(aista_bench_suite)]
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 #[cfg(aista_bench_suite)]
@@ -375,6 +378,321 @@ fn test_capability_revoke_tree() {
     );
     delete_cap(ep, "delete revoke endpoint");
     done("capability revoke tree");
+}
+
+fn get_accounting_info() -> AccountingInfo {
+    let mut info = AccountingInfo {
+        abi_version: 0,
+        tasks_used: 0,
+        tasks_max: 0,
+        endpoints_used: 0,
+        notifications_used: 0,
+        as_used: 0,
+        replies_used: 0,
+        mmios_used: 0,
+        untyped_used: 0,
+        arena_pages_used: 0,
+        arena_pages_total: 0,
+        user_frames_used: 0,
+        pt_pages_used: 0,
+        banked_frames: 0,
+        untyped_pages_reserved: 0,
+        kernel_static_bytes: 0,
+    };
+    expect_eq(
+        syscall(
+            SYS_ACCOUNTING_INFO,
+            &mut info as *mut AccountingInfo as usize,
+            ACCOUNTING_INFO_SIZE,
+            0,
+            0,
+        ),
+        0,
+        "accounting info",
+    );
+    info
+}
+
+fn assert_accounting_eq(before: &AccountingInfo, after: &AccountingInfo, what: &str) {
+    if before.tasks_used != after.tasks_used
+        || before.endpoints_used != after.endpoints_used
+        || before.notifications_used != after.notifications_used
+        || before.as_used != after.as_used
+        || before.replies_used != after.replies_used
+        || before.mmios_used != after.mmios_used
+        || before.untyped_used != after.untyped_used
+        || before.arena_pages_used != after.arena_pages_used
+        || before.user_frames_used != after.user_frames_used
+        || before.pt_pages_used != after.pt_pages_used
+        || before.untyped_pages_reserved != after.untyped_pages_reserved
+    {
+        fail(what);
+    }
+}
+
+fn test_hardening_and_pt_reclaim() {
+    let before = get_accounting_info();
+    if before.abi_version != ABI_VERSION as u64 || before.kernel_static_bytes == 0 {
+        fail("accounting info version or static bytes");
+    }
+    expect_eq(
+        syscall(SYS_ACCOUNTING_INFO, 0x1000, ACCOUNTING_INFO_SIZE, 0, 0),
+        ERR_FAULT,
+        "accounting info bad ptr",
+    );
+    let mut dummy = before;
+    expect_eq(
+        syscall(
+            SYS_ACCOUNTING_INFO,
+            &mut dummy as *mut AccountingInfo as usize,
+            ACCOUNTING_INFO_SIZE - 8,
+            0,
+            0,
+        ),
+        ERR_INVAL,
+        "accounting info wrong size",
+    );
+
+    // Bootstrap root authority cannot be deleted.
+    expect_eq(
+        syscall(SYS_CAP_DELETE, AUTH, 0, 0, 0),
+        ERR_PERM,
+        "root authority delete rejected",
+    );
+
+    // W^X enforcement + empty intermediate page-table page reclamation on UNMAP.
+    let as_h = as_create();
+    let f = frame_alloc();
+    expect_eq(
+        syscall(
+            SYS_MAP,
+            as_h,
+            f,
+            VA_DATA,
+            PROT_READ | PROT_WRITE | PROT_EXEC,
+        ),
+        ERR_INVAL,
+        "W^X mapping rejected",
+    );
+    let mid = get_accounting_info();
+    // Map at 0x1_0000_0000 (vpn2 = 4) so fresh L1 and L0 tables are allocated.
+    const HIGH_VA: usize = 0x1_0000_0000;
+    map_page(as_h, f, HIGH_VA, PROT_READ | PROT_WRITE, "map high VA");
+    let mapped = get_accounting_info();
+    if mapped.pt_pages_used != mid.pt_pages_used + 2 {
+        fail("expected +2 page-table pages for high VA");
+    }
+    expect_eq(syscall(SYS_UNMAP, as_h, HIGH_VA, 0, 0), 0, "unmap high VA");
+    let unmapped = get_accounting_info();
+    if unmapped.pt_pages_used != mid.pt_pages_used {
+        fail("empty L0/L1 page-table pages not reclaimed on unmap");
+    }
+    delete_cap(f, "delete hardening frame");
+    delete_cap(as_h, "delete hardening AS");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "hardening and PT reclaim leaked resources");
+    done("W^X enforcement, immutable root authority and eager empty page-table reclaim");
+}
+
+fn test_untyped_and_memory_service() {
+    let before = get_accounting_info();
+    // Invalid sizes / wrong authority rejected.
+    expect_eq(
+        syscall(SYS_UNTYPED_CREATE, AUTH, 0, 0, 0),
+        ERR_INVAL,
+        "untyped zero pages rejected",
+    );
+    expect_eq(
+        syscall(SYS_UNTYPED_CREATE, AUTH, 65, 0, 0),
+        ERR_INVAL,
+        "untyped oversized rejected",
+    );
+
+    let ut = must(
+        syscall(SYS_UNTYPED_CREATE, AUTH, 16, 0, 0),
+        "untyped create 16",
+    );
+    let snap = get_accounting_info();
+    if snap.untyped_used != before.untyped_used + 1
+        || snap.untyped_pages_reserved != before.untyped_pages_reserved + 16
+        || snap.arena_pages_used != before.arena_pages_used + 16
+    {
+        fail("untyped create accounting mismatch");
+    }
+
+    // Split child Untyped (6 pages) and retype Frame, AS, Endpoint, Notification.
+    let child = must(
+        syscall(SYS_UNTYPED_RETYPE, ut, OBJ_UNTYPED, 6, 0),
+        "untyped split 6",
+    );
+    expect_eq(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_UNTYPED, 7, 0),
+        ERR_NOMEM,
+        "child untyped over-split rejected",
+    );
+    let uf = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_FRAME, 0, 0),
+        "retype frame",
+    );
+    let uas = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_AS, 0, 0),
+        "retype AS",
+    );
+    let uep1 = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_ENDPOINT, 0, 0),
+        "retype ep 1",
+    );
+    let uep2 = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_ENDPOINT, 0, 0),
+        "retype ep 2 from same slab",
+    );
+    let unot = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_NOTIFICATION, 0, 0),
+        "retype notification",
+    );
+    // Remaining in child: 6 - 1(frame) - 2(AS) - 1(ep slab) - 1(notif slab) = 1 page.
+    let uf2 = must(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_FRAME, 0, 0),
+        "retype last page frame",
+    );
+    expect_eq(
+        syscall(SYS_UNTYPED_RETYPE, child, OBJ_FRAME, 0, 0),
+        ERR_NOMEM,
+        "exhausted child untyped rejects frame retype",
+    );
+    // Exercise retyped objects.
+    map_page(uas, uf, VA_DATA, PROT_READ | PROT_WRITE, "map untyped frame in untyped AS");
+    let ping = [0x11u64, 0x22, 0x33, 0x44];
+    let mut pong = [0u64; 4];
+    expect_eq(syscall(SYS_SEND, uep1, ping.as_ptr() as usize, 0, 0), 0, "send on untyped ep");
+    expect_eq(syscall(SYS_RECV, uep1, pong.as_mut_ptr() as usize, 0, 0), 0, "recv on untyped ep");
+    if pong != ping {
+        fail("untyped endpoint payload mismatch");
+    }
+    expect_eq(syscall(SYS_NOTIFY_SIGNAL, unot, 0x9, 0, 0), 0, "signal untyped notif");
+    let mut w = 0u64;
+    expect_eq(syscall(SYS_NOTIFY_WAIT, unot, &mut w as *mut u64 as usize, 0, 0), 0, "wait untyped notif");
+    if w != 0x9 {
+        fail("untyped notification mismatch");
+    }
+    // Revoking parent ut revokes child untyped AND all objects carved from it.
+    expect_eq(syscall(SYS_REVOKE, ut, 0, 0, 0), 0, "revoke untyped tree");
+    expect_eq(syscall(SYS_CAP_DELETE, child, 0, 0, 0), ERR_BADF, "revoked child untyped gone");
+    expect_eq(syscall(SYS_CAP_DELETE, uep2, 0, 0, 0), ERR_BADF, "revoked slab ep gone");
+    expect_eq(syscall(SYS_CAP_DELETE, uf2, 0, 0, 0), ERR_BADF, "revoked retyped frame gone");
+    delete_cap(ut, "delete parent untyped");
+    let after_direct = get_accounting_info();
+    assert_accounting_eq(&before, &after_direct, "untyped retype/revoke leaked pages or slabs");
+
+    // U-mode Memory Service: give it ONLY an Untyped(8) cap and IPC channels
+    // (no bootstrap authority), enforce quota=3 frames, and verify zero leaks.
+    let mem_ut = must(syscall(SYS_UNTYPED_CREATE, AUTH, 8, 0, 0), "mem_service untyped");
+    let svc_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "mem_service rpc ep");
+    let deliv_ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "mem_service delivery ep");
+    let (ms_as, ms_tcb) = load_task(MEM_SERVICE_IMG, 3);
+    expect_eq(syscall(SYS_CAP_GRANT, ms_tcb, 0, svc_ep, RIGHT_RECV), 0, "grant mem_svc recv");
+    expect_eq(syscall(SYS_CAP_GRANT, ms_tcb, 1, mem_ut, RIGHT_RETYPE), 1, "grant mem_svc untyped");
+    expect_eq(syscall(SYS_CAP_GRANT, ms_tcb, 2, deliv_ep, RIGHT_SEND), 2, "grant mem_svc delivery");
+    // Drop init's untyped handle so mem_service is sole holder of the region.
+    delete_cap(mem_ut, "drop init ref on mem_service untyped");
+    start_task(ms_tcb, "start mem_service");
+
+    const MEM_MAGIC: u64 = 0x4d45_4d53_5643_0001;
+    let mut got_frames = [0usize; 3];
+    for i in 0..3 {
+        let req = [MEM_MAGIC, 1, 0, 0];
+        let mut rep = [0u64; 4];
+        expect_eq(syscall(SYS_CALL, svc_ep, req.as_ptr() as usize, rep.as_mut_ptr() as usize, 0), 0, "mem_svc alloc frame");
+        if rep[0] != MEM_MAGIC || rep[1] != 0 {
+            fail("mem_svc frame alloc reply");
+        }
+        let mut env = [0u64; 4];
+        let slot = [30u16 + i as u16];
+        expect_eq(syscall(SYS_RECV_CAPS, deliv_ep, env.as_mut_ptr() as usize, slot.as_ptr() as usize, 1), 1, "recv frame from mem_svc");
+        got_frames[i] = must(syscall(SYS_CAP_RESOLVE, slot[0] as usize, 0, 0, 0), "resolve mem_svc frame");
+        let val = 0xfeed_0000u64 + i as u64;
+        expect_eq(syscall(SYS_FRAME_WRITE, got_frames[i], &val as *const u64 as usize, 8, 0), 0, "write mem_svc frame");
+    }
+    // 4th frame exceeds U-mode policy quota=3.
+    let req_over = [MEM_MAGIC, 1, 0, 0];
+    let mut rep_over = [0u64; 4];
+    expect_eq(syscall(SYS_CALL, svc_ep, req_over.as_ptr() as usize, rep_over.as_mut_ptr() as usize, 0), 0, "mem_svc quota check");
+    if rep_over[1] != 1 {
+        fail("mem_svc did not enforce quota");
+    }
+    // Request an Untyped-backed Endpoint from mem_service.
+    let req_ep = [MEM_MAGIC, 2, 0, 0];
+    let mut rep_ep = [0u64; 4];
+    expect_eq(syscall(SYS_CALL, svc_ep, req_ep.as_ptr() as usize, rep_ep.as_mut_ptr() as usize, 0), 0, "mem_svc alloc ep");
+    if rep_ep[1] != 0 {
+        fail("mem_svc ep alloc reply");
+    }
+    let mut env_ep = [0u64; 4];
+    let slot_ep = [35u16];
+    expect_eq(syscall(SYS_RECV_CAPS, deliv_ep, env_ep.as_mut_ptr() as usize, slot_ep.as_ptr() as usize, 1), 1, "recv ep from mem_svc");
+    let uep = must(syscall(SYS_CAP_RESOLVE, 35, 0, 0, 0), "resolve mem_svc ep");
+    expect_eq(syscall(SYS_SEND, uep, ping.as_ptr() as usize, 0, 0), 0, "send on mem_svc ep");
+    expect_eq(syscall(SYS_RECV, uep, pong.as_mut_ptr() as usize, 0, 0), 0, "recv on mem_svc ep");
+    if pong != ping {
+        fail("mem_svc ep payload");
+    }
+    delete_cap(uep, "delete mem_svc ep");
+    for i in 0..3 {
+        delete_cap(got_frames[i], "delete mem_svc frame");
+    }
+    let req_bye = [MEM_MAGIC, 3, 0, 0];
+    let mut rep_bye = [0u64; 4];
+    expect_eq(syscall(SYS_CALL, svc_ep, req_bye.as_ptr() as usize, rep_bye.as_mut_ptr() as usize, 0), 0, "mem_svc shutdown");
+    if wait_status(ms_tcb) != 0 {
+        fail("mem_service exit status");
+    }
+    cleanup_task(ms_tcb, ms_as);
+    delete_cap(deliv_ep, "delete mem_svc delivery ep");
+    delete_cap(svc_ep, "delete mem_svc rpc ep");
+    let after_svc = get_accounting_info();
+    assert_accounting_eq(&before, &after_svc, "mem_service leaked untyped pages or objects");
+    done("Untyped memory retype/split/revoke, U-mode Memory Service quota and zero-leak accounting");
+}
+
+fn test_zero_copy_multi_frame_ring() {
+    let before = get_accounting_info();
+    let ep = must(syscall(SYS_ENDPOINT, AUTH, 0, 0, 0), "ring endpoint");
+    let client_send = must(syscall(SYS_DERIVE, ep, RIGHT_SEND, 0, 0), "derive ring send");
+    let ring_ut = must(syscall(SYS_UNTYPED_CREATE, AUTH, 8, 0, 0), "ring client untyped");
+
+    let (svc_as, svc) = load_task(RING_SERVICE_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, svc, 0, ep, RIGHT_RECV), 0, "grant ring svc recv");
+    expect_eq(
+        syscall(SYS_CAP_GRANT, svc, 1, svc_as, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT),
+        1,
+        "grant ring svc AS",
+    );
+
+    let (cli_as, cli) = load_task(RING_CLIENT_IMG, 0);
+    expect_eq(syscall(SYS_CAP_GRANT, cli, 0, client_send, RIGHT_SEND), 0, "grant ring cli send");
+    expect_eq(
+        syscall(SYS_CAP_GRANT, cli, 1, cli_as, RIGHT_MAP | RIGHT_UNMAP | RIGHT_PROTECT),
+        1,
+        "grant ring cli AS",
+    );
+    expect_eq(syscall(SYS_CAP_GRANT, cli, 2, ring_ut, RIGHT_RETYPE), 2, "grant ring cli untyped");
+    delete_cap(ring_ut, "drop init ref on ring untyped");
+
+    start_task(svc, "start ring service");
+    start_task(cli, "start ring client");
+    if wait_status(cli) != 0 {
+        fail("ring client failed");
+    }
+    if wait_status(svc) != 0 {
+        fail("ring service failed");
+    }
+    cleanup_task(cli, cli_as);
+    cleanup_task(svc, svc_as);
+    delete_cap(client_send, "delete ring client send");
+    delete_cap(ep, "delete ring endpoint");
+    let after = get_accounting_info();
+    assert_accounting_eq(&before, &after, "multi-frame ring leaked resources");
+    done("multi-frame 32 KiB lock-free zero-copy shared ring across independent AS");
 }
 
 fn test_accounting_observation() {
@@ -1863,6 +2181,9 @@ pub extern "C" fn service_main(_arg: usize) -> ! {
     test_rights_and_echo();
     test_capability_revoke_tree();
     test_accounting_observation();
+    test_hardening_and_pt_reclaim();
+    test_untyped_and_memory_service();
+    test_zero_copy_multi_frame_ring();
     test_preemption_pair();
     test_scheduler_policy();
     test_fault_probes();
