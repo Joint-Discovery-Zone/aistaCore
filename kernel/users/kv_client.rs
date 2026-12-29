@@ -51,7 +51,7 @@ fn exercise(store: &KvClient, full: bool) -> bool {
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn service_main(arg: usize) -> ! {
-    let mut store = KvClient::new(Sender::from_cap(Cap::from_raw(0)));
+    let store = KvClient::new(Sender::from_cap(Cap::from_raw(0)));
     let audit = AuditClient::new(Sender::from_cap(Cap::from_raw(3)));
     if arg == 0 {
         if !exercise(&store, true) {

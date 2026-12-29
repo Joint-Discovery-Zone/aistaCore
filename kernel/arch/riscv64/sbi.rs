@@ -118,11 +118,13 @@ pub fn log(bytes: &[u8]) {
     guard.write_bytes(bytes);
 }
 
+#[allow(dead_code)]
 pub fn log_dec(value: u64) {
     let guard = ConsoleGuard::acquire();
     guard.write_dec(value);
 }
 
+#[allow(dead_code)]
 pub fn log_hex(value: u64) {
     let guard = ConsoleGuard::acquire();
     guard.write_hex(value);

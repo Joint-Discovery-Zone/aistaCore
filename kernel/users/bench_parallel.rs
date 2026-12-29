@@ -6,7 +6,7 @@
 #[path = "aista_sdk.rs"]
 mod sdk;
 use core::panic::PanicInfo;
-use sdk::{exit, hart_id, log, log_dec, time_ticks, Cap, Client, Message, Notification, Receiver, Sender, Server};
+use sdk::{exit, hart_id, log, time_ticks, Cap, Client, Message, Notification, Receiver, Sender, Server};
 
 const SAMPLES: usize = 128;
 const MAGIC: u64 = 0x5041_5241_4c4c_454c;

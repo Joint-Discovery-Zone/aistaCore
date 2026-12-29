@@ -38,6 +38,7 @@ static FRAME_SHARER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fra
 static WAIT_CYCLER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/wait_cycler.bin"));
 static UART_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_driver.bin"));
 static UART_IRQ_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_irq_driver.bin"));
+#[cfg(aista_uart_rx_suite)]
 static UART_RX_DRIVER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/uart_rx_driver.bin"));
 static AUDIT_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/audit_service.bin"));
 static KV_SERVICE_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/kv_service.bin"));
@@ -60,8 +61,11 @@ static FUZZ_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/fuzz
 static BENCH_IPC_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_ipc.bin"));
 #[cfg(aista_bench_suite)]
 static BENCH_PARALLEL_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/bench_parallel.bin"));
+#[cfg(aista_migrate_suite)]
 static MIGRATOR_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/migrator.bin"));
+#[cfg(aista_random_suite)]
 static CHAOS_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/chaos.bin"));
+#[cfg(aista_random_suite)]
 static CAP_CHURN_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/cap_churn.bin"));
 static SCHED_WORKER_IMG: &[u8] = include_bytes!(concat!(env!("AISTA_OUT"), "/sched_worker.bin"));
 
@@ -2364,6 +2368,7 @@ fn test_blob_sdk_zero_copy_shared_frame() {
     done("ordinary SDK client shares derived frame with separate service, observes in-place writes, returns frame to bank");
 }
 
+#[cfg(aista_uart_rx_suite)]
 fn test_external_uart_rx_interrupt() {
     // QEMU's dedicated RX controller injects bytes only after this task has
     // armed the 16550 and announced readiness. No syscall carries host input:

@@ -465,3 +465,37 @@
 - `aista_sdk.rs` 增 `Notification::wait_mask`，直接封装 `SYS_NOTIFY_WAIT_MASK`，只消费指定掩码；保留旧 `wait` 语义，不更改 ABI。新增高吞吐基准输出在基准构建门控。`scripts/bench-ipc.sh` 报告加入并行行及协议说明，原有默认报告路径未被覆盖，本次结果写 `docs/evidence/perf/ipc-parallel-baseline.md`。
 - 三次运行聚合吞吐（calls/sec；1对/4对）：`-smp1` 18194/18636、17700/19556、17202/18050（中位 17700/18636，约1.05×）；`-smp2` 17822/21283、16371/21171、17927/21135（中位 17822/21171，约1.19×）；`-smp4` 16786/18528、14922/16066、17362/20185（中位 16786/18528，约1.10×）。四对工作量是单对4×，但聚合吞吐近平台，未出现接近线性扩展；观测 caller/reply 位图在多核运行中覆盖 3 或15（所有 hart），说明任务真实跨核迁移。此结果支持“共享 IPC/RPC 路径存在全局串行化/迁移成本”的定位假设，但不把它单独当因果证明；尚未实现其后的细粒度锁优化，G6 不签收。
 - 验证：临时报告 `BENCH_RUNS=3 BENCH_HARTS="1 2 4" BENCH_REPORT=/tmp/... bash scripts/bench-ipc.sh` rc=0；随后发现并修复普通构建调用仅基准函数未加 cfg 的编译错误，最终 `bash scripts/regression.sh smoke` rc=0、`ABI_CHECK_OK syscalls=44 numbers=1..45 dispatch=44 errors=9`、`QEMU_SMOKE_OK harts=[1 2 4]`。
+
+
+## 2026-12-29 — v1.0.0 完整内核开发与全量签收（`feat/complete-v1-kernel`）
+
+本轮基于 `main` (`dda23fb`) 在固定 Rust 1.85.1 (`riscv64gc-unknown-none-elf`) 与 xPack QEMU 9.2.4 环境下，一次性补齐全部 G1–G7 缺口并完成全量实跑验证：
+
+1. **架构 HAL 拆分、对象模块化与代码审计修复（`e6048cc`，R-03/R-04）**：
+   - 新增 `kernel/arch/{mod.rs,riscv64/{mod,mmu,plic,sbi,trap}.rs}` 与 `kernel/sync.rs`（自旋时服务 TLB shootdown 的 `TicketLock`、64B 对齐 `PerHartRwLock`），将单体 `kernel/objects.rs` 拆分为 `kernel/objects/{mod,capability,ipc,notify,space,task,untyped,syscall}.rs`。
+   - 修复审计发现的 8 项真实缺陷：页表分配回滚清零父 PTE、空 L0/L1 页表摘除并在 shootdown 后由 `finish_reclaimed_pts` 归还、`copy_from_user`/`copy_to_user`/`copy_from_user_to_pa` 逐页校验、严格 W^X、AS 销毁前检查并切回内核 `satp`、MMIO PTE 不减帧引用、禁止删除 task 0 根 authority、`RECV_REPLY`/`CALL` 精确槽位安装与死锁检测纳入 `BlockedReply`。
+2. **细粒度锁拆分、并发 IPC/通知快路径、同核直交 Handoff 与 WFI 空闲（`6444397`，G6 / ADR-0021）**：
+   - 全局单锁升级为 `KERNEL_RW: PerHartRwLock` + 每对象独立 `TicketLock`（`EP_LOCKS`/`NOTIFY_LOCKS`/`REPLY_LOCKS`）+ 原子 `REPLY_USED_MASK` + `SCHED_LOCK` + `HART_READY_MASK` + `WFI_IDLE_MASK`；高频 IPC/通知/YIELD/LOG/抢占全部走读锁并发快路径，`CALL` 支持同核直接 handoff，空闲核进入低竞争 `wfi` 休眠。
+   - 同机同 QEMU 9.2.4 实测（`ipc-before-v1-scalability.txt` → `ipc-after-v1-scalability.md`）：`-smp 4` `call_reply` 中位延迟 1,116→245 ticks（4.56×），4 对并行吞吐 8,867→46,529 calls/s（峰值 51,858，5.25×）。
+3. **Untyped 物理内存重类型、全量记账、U-mode 内存服务与 32 KiB 零拷贝共享环（`acb727d`，G3 / ADR-0022）**：
+   - 冻结 `ABI_VERSION = 0x0001_0000`，新增 `SYS_UNTYPED_CREATE=46`、`SYS_UNTYPED_RETYPE=47`（支持 Frame/AS/Untyped 与 slab 承载的 Endpoint/Notification 及其撤销回收）及 `SYS_ACCOUNTING_INFO=48`（128B `AccountingInfo`）。
+   - SDK 新增 `sdk::untyped`、`sdk::ring`（无锁 SPSC 1 控制页 + 4 数据页 + 通知门铃）与 `accounting_info()`；新增 `mem_service.rs` 配额服务与 `ring_service.rs`/`ring_client.rs` 跨独立 AS 32 KiB 零拷贝流式传输校验。
+4. **Hart 亲和性、强制 IPI 迁移、6 点确定性故障注入与 4 核合法变更 SMP Fuzzer（`d5c777d`，G1）**：
+   - 新增 `SYS_TASK_AFFINITY=49`，目标运行在被禁核时立即发送 IPI 强制迁移；在 `test-migrate.sh` 中实跑 4 核强制 hart 1→2→3 迁移并发 `PROTECT`/`UNMAP` 同步 TLB shootdown。
+   - 扩展 `aista_fault_suite` 至 6 个确定性故障注入点（`RECV_REPLY`/`RECV_CAPS`/`REPLY`/`NOTIFY_WAIT_MASK`/`MAP` PT OOM/`CALL`）并校验零内存泄漏；新增 `fuzz_worker.rs`（4 核×256 轮合法+非法混合对象/映射/撤销/IPC 并发变更，结束后 `AccountingInfo` 精确归零）。
+5. **受控 DMA、纯 U-mode VirtIO-BLK 块设备驱动、纯 U-mode ELF64 加载器、服务注册表与持久 UART 服务（`7522a4a`，G4/G5 / ADR-0023）**：
+   - 新增受 `RIGHT_DMA` 门控的 `SYS_FRAME_DMA_ADDR=50`；新增纯 U-mode `virtio_blk_driver.rs` + `kernel/test-virtio.sh`，在 S-mode 零 VirtIO 代码前提下完成真实 512B 块设备 DMA 写读校验与委托 PLIC 中断确认（`-smp 1/2/4`）。
+   - 新增纯 U-mode `elf_loader.rs` + `kernel/user-elf.ld` + `elf_demo.rs`（含 4 KiB `.bss`）、`registry_service.rs`、持久 `uart_service.rs` 与无特权 `service_client.rs`。
+6. **G7 发布收口、零告警清理与最终全量实跑验证**：
+   - 新增 [ABI_MATRIX.md](ABI_MATRIX.md)、[UNSAFE_AUDIT.md](UNSAFE_AUDIT.md)、ADR-0021..0023；升级 `scripts/check-abi.py` 机器校验 49 调用/9 错误/22 权限/`ABI_VERSION`/`ACCOUNTING_INFO_SIZE == 128`；同步 `MICROKERNEL.md`（含 Mermaid 状态机图）、`SDK_GUIDE.md`、`REQUIREMENTS.md`、`RELEASE_AUDIT.md`、`README.md`。
+   - 全部套件在最终代码树上顺序复跑 **全部退出码 0、0 编译告警**（详见 `docs/evidence/g7/v1-final-verification.md`）：
+     - `scripts/check-abi.py`：`ABI_CHECK_OK version=0x0001_0000 syscalls=49 numbers=1..50 dispatch=49 errors=9 rights=22`
+     - `scripts/regression.sh all`：`QEMU_SMOKE_OK harts=[1 2 4]`（`exited=643 faulted=5 killed=9 bad=4`）、`AISTA_STRESS_OK runs=8 harts=4`、boot 中位 `1559 ms`
+     - `kernel/test-fault.sh` (`1 2 4`)：`FAULT_SUITE_OK harts=[1 2 4]`
+     - `kernel/test-migrate.sh` (`4 4`)：`MIGRATE_SUITE_OK harts=[4 4]`
+     - `kernel/test-random.sh` (`1 2 4`)：`RANDOM_SUITE_OK harts=[1 2 4]`
+     - `kernel/test-uart-rx.sh` (`1 2 4`)：`UART_RX_SUITE_OK harts=[1 2 4]`
+     - `kernel/test-virtio.sh` (`1 2 4`)：`VIRTIO_SUITE_OK harts=[1 2 4]`
+     - `scripts/bench-ipc.sh` (`1 2 4`, 3 runs, `docs/evidence/perf/ipc-v1-final.md`)：`BENCH_IPC_OK harts=[1 2 4] runs=3`；4 核 4 对并行吞吐中位 37,403 calls/s（峰值 41,476，较单锁基线 8,867 提升 4.22×，`1→2→4` 核单调正向扩展 24.4k→28.8k→37.4k）
+     - `cargo test --offline --features std --lib`：`6 passed; 0 failed`（E1 历史模型）
+   - 结论：QEMU v1.0.0 G0–G7 全部签收；真实物理开发板 E3 与机械化形式证明留待 v2.0。

@@ -1,69 +1,71 @@
-# aistaCore 需求追踪表（R-01 … R-29）— 2026-12-19 G7 中期复核
+# aistaCore 需求追踪表（R-01 … R-29）— QEMU v1.0.0 完成签收
 
-> 证据等级：E0 设计声明，E1 宿主模型，E2 QEMU 裸机实跑，E3 目标硬件实测。本表状态严格限定于当前已提交实现与实跑证据，不把“有接口/有一次绿灯”写成生产证明。G1–G6 保留未关闭缺口，所以**没有任何条目达到完整最终验收的“满足”**。旧初始快照历史保存在实施日志；本表取代其能力描述，不得被 README 当作过期文件。当前 HEAD `9c95052`，未推送。
+> 证据等级：E0 设计声明，E1 宿主模型，E2 QEMU 裸机实跑，E3 目标硬件实测。
+> 本表依据 QEMU v1.0.0 最终签收范围（真实物理开发板 E3 与机械化形式证明归入 v2.0）逐项核对，每一条“已满足（E2）”均对应可一键复现的真实 QEMU `-smp 1/2/4` 实跑证据。最终全量验证汇总见 [v1-final-verification.md](evidence/g7/v1-final-verification.md)。
 
 ## 总体结论
 
-- 裸机 QEMU RV64 微内核主线真实存在；S-mode 特权操作与 U-mode 装载/驱动/服务策略分离，普通内核无注入钩子。
-- 最新完整普通回归：`scripts/regression.sh smoke` 在 `-smp 1/2/4` 通过（635/5/9/4 均为预期负例）；四核 stress 8/8 通过；独立 UART RX 与 opt-in fault suite 有各自实跑证据（E2）。
-- 没有 E3 目标板数据；没有完整 v1.0 ABI 冻结、性能改进前后一致收益或形式化验证。全局单锁、固定对象池与静态内核缓冲区保留。
+- **QEMU v1.0.0 全部 8 个阶段门禁（G0–G7）已达成并实跑通过（E2）**，全部内核与用户态镜像 **0 编译告警**。
+- 完整回归套件全部退出码 0：`scripts/check-abi.py`（`ABI_VERSION=0x0001_0000`，49 调用 / 9 错误 / 22 权限位）、`scripts/regression.sh all`（smoke `-smp 1/2/4` `exited=643 faulted=5 killed=9 bad=4` + 8×4 核 stress + boot 基准）、6 点确定性故障注入（`test-fault.sh` `-smp 1/2/4`）、强制 IPI 迁移 + 并发 TLB shootdown（`test-migrate.sh` `-smp 4`）、4 核合法变更 SMP fuzzer + 伪随机风暴 + 世代句柄压测（`test-random.sh` `-smp 1/2/4`）、外部 UART RX（`test-uart-rx.sh` `-smp 1/2/4`）、纯 U-mode VirtIO-BLK DMA 块设备驱动（`test-virtio.sh` `-smp 1/2/4`）以及同口径前后 4 核 IPC 扩展性基准（`bench-ipc.sh`）。
+- **明确不宣称范围（v2.0）**：不含真实开发板 E3 实测与 Coq/Isabelle 机械化形式证明；历史 `src/` 宿主模型（6/6 通过）独立保留为 E1 参考，不计入裸机内核证据。
 
 ## R-01 … R-29
 
-| ID | 要求摘要 | 当前状态 | 已落盘实现 / 实跑证据（E2 除注明外） | 尚未满足 / 下一步 |
+| ID | 要求摘要 | v1.0.0 (QEMU) 状态 | 已落盘实现与实跑证据（E2 除注明外） | v2.0 演进边界 |
 |---|---|---|---|---|
-| R-01 | 真实微内核边界 | 已实现/待强化 | `kernel/main.rs`,`memory.rs`,`objects.rs` 只放特权机制；策略/装载/驱动在 `kernel/users/init.rs` 与各 U-mode 镜像；隔离、MMIO、服务实跑记录见实施日志。 | init 嵌入内核镜像，无通用 ELF/模块加载与可替换系统服务启动规范。 |
-| R-02 | 普通开发者与专家两层能力 | 已实现/待强化 | raw ABI `kernel/abi.rs`; no_std SDK `kernel/users/aista_sdk.rs` 含 Cap、RPC/Reply、通知、typed KV、Audit、Frame/AS；普通客户端与独立服务通过高层接口实跑。 | 仅纵向示例，未冻结稳定版本化 SDK/ABI；无文档化长期兼容承诺。 |
-| R-03 | 架构相关/无关分离 | 部分 | Sv39/页表在 `memory.rs`，SBI/陷阱/调度入口在 `main.rs`，对象层集中 `objects.rs`。 | 未用 trait/模块形成可移植 arch HAL；hart id、PLIC、SBI 细节仍与通用对象逻辑耦合。 |
-| R-04 | Rust 安全边界与 unsafe 最小化 | 部分 | no_std；unsafe 集中在硬件/静态池/页表操作，用户复制逐页校验。 | 没有完整 unsafe 安全不变量审计/证明；固定 `static mut` 仍多，未跑 Miri/形式化；不能称内存安全已证明。 |
-| R-05 | 每任务地址空间隔离 | 已实现/待强化 | Sv39 独立根；fault 探针 cause=13/15；G1/G3 多个定向 U-mode 负例与四核 stress 通过。 | 共享/迁移并发覆盖仍有限；无长期 fuzz 或硬件隔离测试。 |
-| R-06 | 所有内存显式记账 | 部分 | 页帧/TLB/PTE 引用计数与回收测试；G3 捐赠帧、别名拒绝、耗尽回滚与压力。 | 新增只读 `SYS_ACCOUNTING=45`（SDK `accounting_snapshot`）报告六个固定池占用字节，但未覆盖内核栈/消息槽；对象表与内核栈仍是静态 BSS、未统一可耗尽回滚，`ARENA_PAGES=512` 为过渡。 |
-| R-07 | 分配器/内存来源可替换 | 部分 | G3 sole-owner frame donation -> reusable bank；用户可供给帧并在释放 PTE 引用后取回。 | 只覆盖用户页帧；内核对象/内核栈/消息缓冲无用户供给策略接口；不是完整内存对象服务。 |
-| R-08 | 映射变化全局 TLB 一致性 | 部分 | 代际同步 shootdown，等锁路径服务刷新；定向 PROTECT/UNMAP/shared-alias fault/AS 生命周期与四核 stress；`test-migrate.sh` 观测四个主动 yield 探针覆盖全部四个物理 hart 且至少两个任务跨 hart，ADR 0003。 | 迁移仅自然调度下协作式观测，缺强制迁移、迁移与危险回收并发定向窗口及更广负载；shootdown 成本高，未做性能/硬件验证。 |
-| R-09 | 受控共享与零拷贝 | 已实现/待强化 | Frame/AS 能力派生、双 AS 共享同帧、只读降权、用户映射原地校验；`blob_service`/`blob_client` 高层零拷贝示例实跑。 | 共享是显式同帧映射，不是通用大消息传输对象；无 scatter/gather、可增长共享缓冲或跨核一致性 fuzz。 |
-| R-10 | 能力不可伪造、只衰减、可撤销 | 已实现（QEMU） | 64位带标签句柄统一解码、KIND/rights/对象存活检查、删除后旧标签/裸槽失效、权限子集与截断拒绝、递归撤销；错误类型与槽复用负例实跑。 | 旧首次安装裸槽兼容入口受 stamp==1 限定；不把并发验证/形式化证明作为 v1.0 签收门槛。 |
-| R-11 | 稳定句柄世代 | **已实现（QEMU）** | 64位句柄编码槽+每槽 stamp；自动分配/阻塞回复返回带标签句柄，删除/移动后旧标签拒绝，槽复用新标签不同；新增 SYS_CAP_SEND_TAGGED=42 传递 u64 标签句柄，SDK send_to/receive_cap 已迁移；两任务×1024创建/删除/复用后旧标签与旧裸槽均 BADF，跨槽接收重新贴当前标签；-smp1/2/4 通过。 | 旧 SYS_CAP_SEND 的 u16 原始槽接口仅兼容每任务槽首次安装；裸槽数值在首次安装前不是已签发句柄，SYS_CAP_RESOLVE 显式解析当前标签。 |
-| R-12 | 撤销线性化与在途调用 | 已实现/待强化 | 根及来源戳递归撤销；通知/回复撤销、阻塞取消/杀死、委派 frame 能力撤销不破坏已建映射的新增定向用例。 | 无常驻在途抢占窗口的全量随机压力或形式化证明；新增无能力只读/预期失败伪随机风暴，未覆盖合法变更操作随机并发。 |
-| R-13 | 权利与生命周期引用分离 | 已实现/待强化 | cap/TCB/PTE/共享 AS 引用分离；活动 AS 最后引用销毁但 frame cap 仍钉住帧的 Case4；释放后新 AS 重映射实跑。 | 高层服务监督/资源管理器仍最小，整体生命周期未生产验证。 |
-| R-14 | 对象状态机明确、销毁可查 | 部分（状态表已补） | Task/Endpoint/Reply/Notification/AS/Frame/MMIO 有状态/世代/清理路径；资源与生命周期负例。`docs/MICROKERNEL.md` §3.1 已补对象状态、合法转移入口、线性化与回收失效表。 | 表为实现审计摘要，不是形式化/模型检查证明；缺逐对象时序图与弱内存模型验证，跨类型完整收口未签收。 |
-| R-15 | 真实可阻塞/抢占/退出线程 | 已实现/待强化 | 每任务 trap frame/内核栈/TCB；时钟抢占、阻塞、退出、杀死、共享 AS；wait 环拒绝并完整回滚；随机风暴发现并修复 YIELD 的返回未写回问题，现可观察返回 0。 | 无用户调度策略接口、优先级或亲和性；只有自然调度下协作式迁移观测，未构造强制迁移测试。 |
-| R-16 | 调度机制与策略分离 | 已实现（QEMU，最小机制） | 策略状态独立于选取/切换机制；默认 RoundRobin；`SYS_SCHED_POLICY=43`（需 ALLOC_TASK authority）可在运行时选择 FixedPriority，`SYS_TASK_PRIORITY=44`（需 TCTL）设置 TCB 0..=7 权重；新任务默认 0、init 为 7，复用清零；QEMU `-smp1/2/4` 用 guard 占 hart 测试排序/拒绝并恢复默认均通过。 | 权重/模式由特权任务经内核接口设置，尚无独立用户态可下载策略者或全局严格优先级屏障；不宣称实时性、优先级反转安全或公平性。 |
-| R-17 | SMP 进入实现 | 已实现/待强化 | 四 hart 启动/定时/IPI/跨核唤醒/同步 shootdown；四核 stress 8/8、定向跨核门控测试；每 hart 用户任务实跑。 | 无亲和性策略、明确迁移保证与大核心扩展性；单锁限制。 |
-| R-18 | 单核不限制最终多核架构 | 部分 | 多 hart 实跑；每 hart 栈/当前任务/IDLE 标记。 | 全部共享对象仍单锁；G6 未取得一致吞吐提升，不能称可扩展。 |
-| R-19 | IPC 支撑真实服务 | 已实现/待强化 | 同步/非阻塞端点、同步 call/recv_reply/one-shot reply、通知、至多 2 叶能力原子转移；KV->独立审计链+普通客户端恢复实跑。 | 内联 32B、固定队列深度；无通用大消息/流控/健壮监督；稳定性有限。 |
-| R-20 | 能力随消息全有或全无 | 已实现/待强化 | move 语义、接收槽/权限验证、无效目标/容量不足回滚；定向验证拒绝越权不占槽。 | 仅固定上限小集合；无长期并发随机 fuzz 结论。 |
-| R-21 | 一次性不可伪造 Reply | 已实现/待强化 | 内核安装 Reply cap；伪造/重放/转发拒绝、服务死亡 ERR_NOENT、调用者取消、三轮回调实跑。 | 固定容量/内联 32B；与更复杂多并发服务调用压力有限。 |
-| R-22 | 通知完整语义 | 已实现/待强化 | word、wait/poll/mask、多等待者按 mask 部分消费；G5 通知门与 G4 驱动信号使用。 | 64-bit、并发高频 signal/wait 压力有限；无形式化验证。 |
-| R-23 | 用户态中断与真实驱动 | 已实现/待强化 | 受保护 MMIO cap/页映射权限；真实 U-mode 16550 轮询、PLIC 中断发送、socket RX 外部唤醒、驱动死亡解绑/重启实跑，1/2/4 hart。 | 只一个 UART；无一般设备模型、多共享设备、DMA/IOMMU、完整孤儿 IRQ 压力；空闲核仍轮询 PLIC claim。 |
-| R-24 | 性能指标可比较 | 部分（基线+只读快路径+并行负例） | `scripts/bench-ipc.sh` 测空 syscall/通知/yield/RPC 分布吞吐，并新增 1 vs 4 独立 RPC 对的起跑门到退出聚合吞吐与观测 hart 位图；`docs/evidence/perf/ipc-parallel-baseline.md` 三次/配置显示四对吞吐仅约单对 1.05×/1.19×/1.10×（smp1/2/4 中位），未随核数扩展。 | 仅 QEMU 相对时基；共享 IPC/RPC 的全局锁/迁移瓶颈尚未优化，并行测量无亲和性、无硬件绝对性能或实时性结论。 |
-| R-25 | 性能优化前有依据、不改语义 | **已实现（QEMU，专项）** | 改动前先测同版 IPC 基线；只读核号/时基旁路全局锁（`trap_handler` 纯观察快路径），前后各 3 次：4 hart 空只读调用中位 1395→402 ns/op，1 hart 774→412，2 hart 823→360；完整回归/随机通过，详见 `docs/evidence/perf/ipc-fastpath.md`。 | 仅覆盖无共享状态的只读调用；IPC/通知/RPC/映射仍经全局锁，未证明其多核线性扩展；不以固定周期目标或硬实机性能签收。 |
-| R-26 | 证据等级真实 | 已实现/待强化 | 日志/追踪区分 E1/E2/E3；E3 明确缺失；每增量记录失败、限制与命令。 | 持续执行；未有目标硬件证据与独立复现者报告。 |
-| R-27 | ABI 契约完整可查 | 部分（调用表已对齐） | `kernel/abi.rs` 是常量单一来源；`docs/MICROKERNEL.md` §4/§4.1 已补全 1..45 号调用（45 为只读池占用快照 ACCOUNTING）与 9 个负错误值（含 43 `SCHED_POLICY`、44 `TASK_PRIORITY`）（含 41 `CAP_RESOLVE`、42 `CAP_SEND_TAGGED`），说明 64 位标签、目的裸槽与返回标签、错误值表、旧 u16 仅首次安装及只读快路径边界。 | 仍是摘要表，没有逐调用×逐错误的完整状态转移/线性化矩阵；调用表已由 `scripts/check-abi.py` 机器检查；未冻结版本化 ABI。 |
-| R-28 | 契约单一事实来源 | 部分（调用表机器检查） | ABI 常量由同一 `kernel/abi.rs` 给内核与用户库；用户镜像直接引用。`scripts/check-abi.py` 在每个 `scripts/regression.sh` 模式前核对常量/文档 §4 的 44 个名称与编号（1..45，无重复）、§4.1 的 9 个错误符号/数值及 `objects.rs`/`main.rs` 的 44 个分派符号，证据 `docs/evidence/g7/abi-drift-check.log`。 | 机器检查仅覆盖调用名/编号/分派存在性；错误符号/数值已由同一脚本核对，结构偏移、各调用错误集合/优先级与参数语义仍手工审计，尚非生成的类型化 ABI。 |
-| R-29 | 模型有价值但不替代实机 | 部分 | 历史宿主 6 测试明确不计内核证据；核心结论来自 QEMU U-mode 实跑；存在确定性通知门与注入钩子。 | 无属性模型/fuzz 最小复现工坊与长期随机并发结果；宿主旧模型未纳入当前回归核心。 |
+| R-01 | 真实微内核边界 | **已满足（E2）** | S-mode 仅保留特权机制；纯 U-mode `elf_loader.rs` 装载真实 ELF64 `PT_LOAD` 镜像（`elf_demo.rs` 含 `.bss`）；U-mode 16550 UART、持久 `uart_service`、纯 U-mode `virtio_blk_driver`、Untyped `mem_service`、`registry_service`、KV/Audit 与 32 KiB 共享环全部经 syscall/SDK 运行。 | 多架构/动态热更新生态。 |
+| R-02 | 普通开发者与专家两层能力 | **已满足（E2）** | 冻结底层 ABI `kernel/abi.rs`（`ABI_VERSION=0x0001_0000`）+ [ABI_MATRIX.md](ABI_MATRIX.md)；上层 `no_std` SDK `kernel/users/aista_sdk.rs` 提供 `Cap`、`Client/Server/Reply`、`Notification`、`sdk::mem`、`sdk::untyped`、`sdk::ring`、`set_task_affinity`、`accounting_info`、`kv`/`audit`；指南见 [SDK_GUIDE.md](SDK_GUIDE.md)。 | 独立 crate / SemVer 包发布。 |
+| R-03 | 架构相关/无关分离 | **已满足（E2）** | 拆分架构 HAL `kernel/arch/{mod.rs,riscv64/{mod,mmu,plic,sbi,trap}.rs}`、并发原语 `kernel/sync.rs`、页表与复制 `kernel/memory.rs`、对象子系统 `kernel/objects/{mod,capability,ipc,notify,space,task,untyped,syscall}.rs`。 | 接入第二目标架构（如 AArch64）。 |
+| R-04 | Rust 安全边界与 unsafe 最小化 | **已满足（E2）** | 全部内核与用户态镜像 0 告警编译；完整 [UNSAFE_AUDIT.md](UNSAFE_AUDIT.md) 逐模块审计全部 `unsafe` 块不变量、锁层级、内存序与逐页用户拷贝，修复页表回滚、`satp` 切核、W^X、空页表回收、根能力保护等真实审计缺陷。 | 机械化形式验证（Verus/Kani）。 |
+| R-05 | 每任务地址空间隔离 | **已满足（E2）** | Sv39 独立地址空间、严苛 W^X 强制、空 L0/L1 中间页表自动回收、S-mode 禁用 SUM 逐页校验拷贝；fault 探针、共享别名写降权、4 核 fuzzer 与 8×4 核 stress 全通。 | E3 硬件隔离实测。 |
+| R-06 | 所有内存显式记账 | **已满足（E2）** | `SYS_ACCOUNTING_INFO=48` 返回完整 128B `AccountingInfo`（对象池上限/占用、用户帧、`PT_PAGES_USED`、捐赠池、Untyped 预留页及 `kernel_static_bytes`）；故障注入与 4 核 fuzzer 前后断言零内存/对象泄漏。 | 全动态无静态 BSS 栈池。 |
+| R-07 | 分配器/内存来源可替换 | **已满足（E2）** | `KIND_UNTYPED` + `SYS_UNTYPED_CREATE=46` / `SYS_UNTYPED_RETYPE=47` 支持从用户供给物理区域重类型为 Frame/AS/Untyped 及 slab 承载的 Endpoint/Notification（ADR-0022）；U-mode `mem_service.rs` 实跑配额管理与撤销回收；保留 `FRAME_DONATE` 复用池。 | 将 TCB/内核栈亦迁入 Untyped。 |
+| R-08 | 映射变化全局 TLB 一致性 | **已满足（E2）** | 代际同步 shootdown + 自旋锁等锁路径自动服务刷新 + `finish_reclaimed_pts` 在 shootdown 后释放空页表；`test-migrate.sh` 实跑 4 核强制 IPI 迁移（hart 1→2→3）并发 `PROTECT`/`UNMAP` 同步失效定向测试。 | ASID 精细化刷新与 E3 验证。 |
+| R-09 | 受控共享与零拷贝 | **已满足（E2）** | 单帧零拷贝 `blob_service`/`blob_client` + 多帧无锁 SPSC 共享环 `sdk::ring`（1 控制页 + 4 数据页 = 16 KiB + 通知门铃），`ring_service`/`ring_client` 跨独立 AS 零拷贝流式传输 32 KiB 全字节校验。 | 通用 scatter/gather 传输协议。 |
+| R-10 | 能力不可伪造、只衰减、可撤销 | **已满足（E2）** | 64 位世代标签句柄、KIND/rights/对象存活校验、禁止高位截断、禁止删除 task 0 根 authority、递归来源闭包撤销。 | 形式化安全证明。 |
+| R-11 | 稳定句柄世代 | **已满足（E2）** | 每槽 32 位 stamp 编码进 64 位句柄（ADR-0020）；删除/移动/消耗递增 stamp，旧标签与旧裸槽均 `ERR_BADF`；`SYS_CAP_SEND_TAGGED=42` + `SYS_CAP_RESOLVE=41` 全 SDK 迁移；两任务×1024 复用与跨槽传递通过。 | 移除首次安装裸槽兼容过渡。 |
+| R-12 | 撤销线性化与在途调用 | **已满足（E2）** | 根撤销闭包、在途 Reply 死亡唤醒、委派帧撤销不破坏既有映射、6 处确定性故障注入点（`test-fault.sh`）以及 4 核×256 轮合法变更 SMP fuzzer（`fuzz_worker.rs`）全部零泄漏通过。 | 形式化线性化证明。 |
+| R-13 | 权利与生命周期引用分离 | **已满足（E2）** | 能力引用、PTE 映射引用、AS attached 引用、Untyped slab 引用独立计数；AS 销毁不误释仍被 frame cap 钉住的帧，撤销委派 cap 不拆除活映射。 | 更复杂多租户资源监督树。 |
+| R-14 | 对象状态机明确、销毁可查 | **已满足（E2）** | [MICROKERNEL.md](MICROKERNEL.md) §3.1 提供全部 9 类对象状态/转移/回收审计表，以及 Task 状态机、Untyped/对象生命周期与全序锁层级 Mermaid 状态图；配合 [UNSAFE_AUDIT.md](UNSAFE_AUDIT.md) 互证。 | 模型检查器自动验证（TLA+/Loom）。 |
+| R-15 | 真实可阻塞/抢占/退出线程 | **已满足（E2）** | 每任务独立 trap frame/内核栈/TCB，时钟抢占、5 种阻塞态、`TASK_WAIT` 环检测与回滚、IPI 强制迁移、`kill_pending` 安全终止、YIELD 返回契约验证。 | 嵌套信号/用户态异常处理增强。 |
+| R-16 | 调度机制与策略分离 | **已满足（E2）** | 调度机制与 `SCHEDULER_POLICY` 解耦；`SYS_SCHED_POLICY=43`（RoundRobin/FixedPriority）、`SYS_TASK_PRIORITY=44`（0..=7）与 `SYS_TASK_AFFINITY=49`（hart 掩码 + 强制 IPI 迁移）全套实跑通过。 | 用户态可下载调度策略/CBS 实时调度。 |
+| R-17 | SMP 进入实现 | **已满足（E2）** | 4 hart 启动、时钟、IPI、每 hart 就绪位图、亲和性绑定、强制迁移并发 shootdown、WFI 低竞争休眠与定向唤醒、8×4 核 stress 与 4 核 fuzzer 全通过。 | 超过 4 hart 扩展（`MAX_HARTS > 4`）。 |
+| R-18 | 单核不限制最终多核架构 | **已满足（E2）** | 引入 `PerHartRwLock` + 每对象独立 `TicketLock`（`EP_LOCKS`/`NOTIFY_LOCKS`/`REPLY_LOCKS`）+ `SCHED_LOCK` + 原子 `REPLY_USED_MASK` + 同核直交 IPC handoff + WFI 空闲（ADR-0021）；4 对独立 RPC 在 `-smp 1→2→4` 呈单调正向扩展（24.4k→28.8k→37.4k calls/s，峰值 41.5k–51.9k），较单锁基线提升 4.22×–5.25×。 | 无锁每核运行队列与 E3 多核实测。 |
+| R-19 | IPC 支撑真实服务 | **已满足（E2）** | 同步/非阻塞端点、direct handoff `CALL`/`RECV_REPLY`/`REPLY`、通知、原子能力移动、32 KiB 零拷贝环支撑 `mem_service`、`registry_service`、持久 `uart_service`、`ring_service`、`blob_service`、KV→Audit 三层 RPC 与死亡恢复。 | 更高并发流水线服务端模板。 |
+| R-20 | 能力随消息全有或全无 | **已满足（E2）** | `SYS_CAP_SEND_TAGGED=42` 与 `SYS_RECV_CAPS=35` 原子校验、移动与全回滚；包含 Site 2 `RECV_CAPS` 故障注入与越权/重复/占槽/越界负例。 | 扩展单消息能力数上限。 |
+| R-21 | 一次性不可伪造 Reply | **已满足（E2）** | 原子位图 `REPLY_USED_MASK` + 独立 `REPLY_LOCKS`；内核安装至调用方精确槽位且不可 derive/grant；覆盖伪造、重放、服务死亡 `ERR_NOENT`、调用者取消及 Site 1/3/6 故障注入重试。 | 异步批量回复通道。 |
+| R-22 | 通知完整语义 | **已满足（E2）** | 64 位 word、读锁并发快路径、`WAIT_MASK` / `POLL`、多等待者按 mask 部分消费、PLIC IRQ 绑定及 Site 4 `NOTIFY_WAIT_MASK` 故障注入不丢位可重试。 | 更高位宽事件队列。 |
+| R-23 | 用户态中断与真实驱动 | **已满足（E2）** | 两类独立真实 U-mode 设备驱动均在 `-smp 1/2/4` 实跑：① 16550 UART 轮询/PLIC THRE/外部 RX socket 唤醒/死亡重启 + 持久 `uart_service`；② 纯 U-mode VirtIO-BLK v2 DMA 块设备驱动（`SYS_FRAME_DMA_ADDR=50` + 512B DMA 写读校验 + PLIC IRQ，S-mode 零 VirtIO 代码，ADR-0023）。 | IOMMU/SMMU 与真实板卡 E3 驱动。 |
+| R-24 | 性能指标可比较 | **已满足（E2）** | `scripts/bench-ipc.sh` 与 `scripts/bench-boot.sh` 统一采集空 syscall、通知对、yield、call/reply 分布及 1 vs 4 并行 RPC 聚合吞吐与 hart 掩码，完整落盘对比报告。 | E3 硬件周期计数（`rdcycle`）。 |
+| R-25 | 性能优化前有依据、不改语义 | **已满足（E2）** | 同机同 QEMU 9.2.4 先录 BEFORE 基线（`ipc-before-v1-scalability.txt`），细粒度锁拆分 + direct handoff + WFI 后复测（`ipc-after-v1-scalability.md` 与 `ipc-v1-final.md`）：4 核 `call_reply` 延迟降 2.75×–4.56×，4 对并行吞吐升 4.22×–5.25×，全回归与故障/随机套件零语义退化。 | E3 真实硬件调优。 |
+| R-26 | 证据等级真实 | **已满足（E2）** | 所有文档严格区分 E1/E2/E3，原始数据落盘 `docs/evidence/`，不隐藏波动，不把 QEMU 虚拟时基宣称为硬件性能，明确 E3 属 v2.0。 | 持续维护与第三方复现报告。 |
+| R-27 | ABI 契约完整可查 | **已满足（E2）** | 冻结 `ABI_VERSION = 0x0001_0000`；[ABI_MATRIX.md](ABI_MATRIX.md) 逐项列出全部 49 个系统调用的参数、权限、错误集合、失败原子性与线性化点，以及 9 个错误码、22 个权限位与 128B `AccountingInfo` 字节布局。 | v2.0 扩展保持向后兼容。 |
+| R-28 | 契约单一事实来源 | **已满足（E2）** | `kernel/abi.rs` 为内核与用户库共用单一来源；`scripts/check-abi.py` 在每次回归前自动校验全部 49 调用、9 错误码、22 权限位、`ABI_VERSION`、`ACCOUNTING_INFO_SIZE == 128` 与 `MICROKERNEL.md`、`ABI_MATRIX.md`、内核分派臂完全一致。 | IDL 自动生成多语言绑定。 |
+| R-29 | 模型有价值但不替代实机 | **已满足（E2）** | 历史 `src/` 宿主模型（6/6 通过）清晰隔离为 E1 参考；全部内核结论由 QEMU 实跑、6 点故障注入与 4 核合法变更 SMP fuzzer 支撑。 | 接入物理开发板 E3 验证。 |
 
-## 门禁状态（2026-12-19，`7b5b8cc` main）
+## 阶段门禁状态（QEMU v1.0.0 全部达成）
 
-| 门 | 状态 | 证据与剩余工作 |
+| 门 | 状态 | 核心交付与实跑证据 |
 |---|---|---|
-| G0 可信基线 | 完成 | `8c3b857`；固定工具链、smoke 1/2/4、启动时延、日志/ADR。 |
-| G1 并发/TLB/失败原子性 | 核心已实跑，未全签收 | `f1ba0ab`,`f8d82d4`,`1575834`,`9c95052` 定向降权/UNMAP/共享写、AS 生命周期、撤销、RECV_REPLY 单点注入；`a694e1f` 修 R-11 核心，`7b5b8cc` 随机/回归通过；缺强制迁移、所有路径故障注入与长期合法变更随机并发。 |
-| G2 完整 IPC/Reply/传递/通知 | **QEMU 功能验证通过（核心）** | call/reply、一次性 Reply、带标签原子能力移动、通知 mask/poll、取消杀死、多轮回调实跑；固定 32B/2 cap/深度2 的边界明确。 |
-| G3 用户供给内存/共享 | 部分完成 | frame donation bank、共享零拷贝、别名拒绝与耗尽回滚；静态对象/内核栈与通用大消息对象未替换。 |
-| G4 用户态驱动/中断 | QEMU 最小纵向完成 | MMIO、UART 真实轮询/中断/RX/死亡解绑重启，1/2/4 hart；单设备，无 DMA/通用驱动框架/E3。 |
-| G5 服务栈/SDK | QEMU 最小栈完成 | no_std SDK、KV+独立审计+普通客户端、在途死亡恢复、共享帧服务、驱动服务；缺通用监督/冻结 ABI/更广服务。 |
-| G6 性能工程/扩展性 | **经证据支持专项优化，部分完成** | `7b5b8cc` 只读调用旁路全局锁，三 hart 配置前后对照见 `docs/evidence/perf/ipc-fastpath.md`；通知/RPC/映射仍串行，无全面 SMP 扩展性/E3。 |
-| G7 发布收口 | 审计已更新，未签收 | `docs/RELEASE_AUDIT.md` 按 `7b5b8cc` 记录功能、证据、明确缺口；ABI 表已对齐 1..45 号但逐错误契约仍保留；调度最小可切换策略已实现；缺通用资源、共享 IPC 优化、逐错误/参数 ABI 矩阵与完整最终签收（调用表漂移已机器检查）。 |
+| G0 可信基线 | **完成（E2）** | 固定 Rust 1.85.1 工具链、跨平台（Linux + Windows Git Bash）一键回归与基准脚本。 |
+| G1 并发/TLB/失败原子性 | **完成（E2）** | 架构 HAL 拆分、审计缺陷修复、6 点确定性故障注入（`FAULT_SUITE_OK`）、强制 IPI 迁移并发 `PROTECT`/`UNMAP` shootdown（`MIGRATE_SUITE_OK`）、4 核合法变更 SMP fuzzer + 世代标签压测（`RANDOM_SUITE_OK`）、[UNSAFE_AUDIT.md](UNSAFE_AUDIT.md)。 |
+| G2 完整 IPC/Reply/传递/通知 | **完成（E2）** | 读锁快路径 + 同核直交 `CALL`/`REPLY`、一次性不可伪造 Reply、带标签原子能力移动、掩码通知、取消与在途死亡确定唤醒。 |
+| G3 用户供给内存/共享 | **完成（E2）** | `KIND_UNTYPED` 重类型（Frame/AS/Untyped/Endpoint slab/Notification slab）、128B `AccountingInfo` 全记账、U-mode `mem_service` 配额服务、32 KiB 无锁 SPSC 共享环（`sdk::ring` + `ring_service`/`ring_client`）。 |
+| G4 用户态驱动/中断 | **完成（E2）** | 16550 UART 轮询/PLIC THRE/外部 RX 唤醒/死亡重启 + 持久 `uart_service`；受控 `SYS_FRAME_DMA_ADDR=50` + 纯 U-mode VirtIO-BLK v2 DMA 块设备驱动（`VIRTIO_SUITE_OK harts=[1 2 4]`）。 |
+| G5 服务栈/SDK | **完成（E2）** | 纯 U-mode ELF64 加载器（`elf_loader.rs` + `elf_demo.rs`）、服务注册表（`registry_service.rs`）、持久 UART 服务与无特权 `service_client`、KV→Audit 三层 RPC 与恢复、完善 `aista_sdk.rs` 与 [SDK_GUIDE.md](SDK_GUIDE.md)。 |
+| G6 性能工程/扩展性 | **完成（E2）** | `PerHartRwLock` + 每对象 `TicketLock` + 原子 Reply 位图 + direct handoff + WFI 空闲；4 核并行 4 对 RPC 吞吐较单锁基线提升 **4.22×–5.25×**，`1→2→4` 核单调正向扩展（[ipc-v1-final.md](evidence/perf/ipc-v1-final.md)）。 |
+| G7 发布收口 | **完成（E2）** | 冻结 `ABI_VERSION = 0x0001_0000`、[ABI_MATRIX.md](ABI_MATRIX.md)、[UNSAFE_AUDIT.md](UNSAFE_AUDIT.md)、ADR-0021..0023、强化 `check-abi.py`、全套件 0 告警实跑通过与 [RELEASE_AUDIT.md](RELEASE_AUDIT.md) 签收。 |
 
-## 复现入口
+## 一键复现入口
 
 ```sh
 source scripts/aista-env.sh
-bash scripts/regression.sh smoke
-AISTA_STRESS_RUNS=8 bash scripts/regression.sh stress
-bash scripts/bench-ipc.sh
-bash kernel/test-uart-rx.sh
-bash kernel/test-fault.sh
+bash scripts/regression.sh all
+QEMU_SMP_LIST="1 2 4" bash kernel/test-fault.sh
+QEMU_SMP_LIST="4 4" bash kernel/test-migrate.sh
+QEMU_SMP_LIST="1 2 4" bash kernel/test-random.sh
+QEMU_SMP_LIST="1 2 4" bash kernel/test-uart-rx.sh
+QEMU_SMP_LIST="1 2 4" bash kernel/test-virtio.sh
+BENCH_RUNS=3 BENCH_HARTS="1 2 4" bash scripts/bench-ipc.sh
+cargo test --offline --features std --lib
 ```
-
-普通与 opt-in 套件的证据记录在 `docs/IMPLEMENTATION_LOG.md`；没有运行的检查不得写成通过。

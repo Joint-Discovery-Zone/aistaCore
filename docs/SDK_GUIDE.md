@@ -1,63 +1,62 @@
-# aistaCore 最小用户态 SDK 与服务示例
+# aistaCore 用户态 SDK 与服务开发指南（v1.0.0）
 
-当前 SDK 是 `kernel/users/aista_sdk.rs`：一个由用户镜像 `#[path = "aista_sdk.rs"] mod sdk;` 引入的 `no_std` 模块，不是单独的稳定 crate ABI，也不提供 `alloc`/`std`。它不改变内核 ABI v2，所有能力检查、页表操作、IPC、一次性 Reply 和通知仍由内核执行。
+`kernel/users/aista_sdk.rs` 是面向普通 U-mode 应用与系统服务的 `no_std` SDK（通过 `#[path = "aista_sdk.rs"] mod sdk;` 引入，零 `std`/`alloc` 依赖），严格遵循内核冻结 ABI `ABI_VERSION = 0x0001_0000`（见 [ABI_MATRIX.md](ABI_MATRIX.md)）。普通应用和服务无需手写 `ecall`、寄存器号或裸物理地址，全部隔离、权限与回收仍由 S-mode 内核强制执行。
 
-## 已提供的高层接口
+## 1. SDK 核心模块一览
 
-- `Cap`：线性所有权；`derive` 降权，`close` 删除。不能用整数句柄冒充新能力。
-- `create_endpoint` / `create_notification`：用 bootstrap authority 创建对象。
-- `Sender::send`、`Receiver::receive_cap`：FIFO 消息与一次能力附加传输。
-- `Client::call` / `Server::receive` / `Reply::send`：同步调用、一次性回复；服务端必须把每次调用当作一个独立事务。
-- `Notification::signal` / `wait`：掩码通知等待。
-- `sdk::kv::KvClient` / `sdk::kv::KvStore`：最小资源服务及其类型化客户端。`put/get/delete/ping/shutdown` 是普通开发者使用的接口；请求编号不泄露到应用层。
+| 模块 / 类型 | 对应机制与用途 |
+|---|---|
+| `Cap` | 线性所有权能力句柄（64 位带世代标签）；`derive(rights)` 降权、`close()` 删除、`send_to()` / `send_caps2()` 经 `SYS_CAP_SEND_TAGGED` 原子移动能力，失败退回所有权。 |
+| `Sender` / `Receiver` | 端点单向发送与接收；`receive_cap` / `receive_caps2` 接收后自动 `SYS_CAP_RESOLVE` 获取最新世代标签。 |
+| `Client` / `Server` / `Reply` | 同步一次性 RPC；`Reply::send` 消耗一次性回复能力，服务死亡自动向调用方返回 `Error::NoEntry`。 |
+| `Notification` | 64 位事件通知；`signal(bits)`、`wait(bits)` 与不消耗无关位的 `wait_mask(mask)`。 |
+| `sdk::mem::{AddressSpace, Frame}` | 地址空间与物理帧封装（不暴露 PPN）：`allocate`、`derive`、`map`、`protect`、`unmap`、`donate`、`send_to`。 |
+| `sdk::untyped::Untyped` | 用户供给 Untyped 内存区域：`create(auth, pages)`、`split(pages)`、`retype_frame`、`retype_endpoint`、`retype_notification`、`retype_address_space`、`revoke_children`。 |
+| `sdk::ring::{RingControl, SlotMeta}` | 纯用户态无锁 SPSC 多帧零拷贝共享环（1 控制页 + 4×4 KiB 数据页 + `Notification` 门铃），使用 `Acquire`/`Release` 原子索引。 |
+| `accounting_snapshot()` / `accounting_info()` | 读取紧凑 6 池快照或完整 128B `AccountingInfo`（对象池、页表页、用户帧、捐赠池、Untyped 预留页、静态内核字节数）。 |
+| `set_task_affinity(&tcb, mask)` | 设置存活 TCB 物理核亲和性（`0`=任意在线核），必要时触发 IPI 立即迁移。 |
+| `hart_id()` / `time_ticks()` / `yield_now()` | 无锁读当前物理 hart、单调虚拟时钟 ticks 及主动让出调度。 |
+| `sdk::kv` / `sdk::audit` | 类型化 KV 存储客户端/服务端与独立审计服务协议示例。 |
 
-## 运行现有示例
+## 2. 内置系统服务与参考实现
 
-在仓库根目录执行：
+所有示例与系统服务均运行在 U-mode，可通过一键回归验证：
 
 ```bash
 source scripts/aista-env.sh
 bash scripts/regression.sh smoke
+QEMU_SMP_LIST="1 2 4" bash kernel/test-virtio.sh
 ```
 
-其中 `kernel/users/kv_service.rs` 是资源服务，`kernel/users/kv_client.rs` 是普通客户端。`init` 只负责策略：分配/装载镜像、派生发送/接收能力、把能力授给各任务，然后启动。客户端进程不手写任何 `ecall` 或原始消息寄存器；它只调用 `KvClient` 的 `ping/put/get/delete/shutdown`。
+### 2.1 三层协作服务与故障恢复（KV → Audit）
+- 文件：`kernel/users/kv_service.rs`、`kernel/users/audit_service.rs`、`kernel/users/kv_client.rs`。
+- KV 服务在执行每次 `put/get/delete/ping/shutdown` 前先同步调用独立 `audit_service`，审计成功后才更新状态并回复原调用者。
+- 当旧 KV 实例在途被杀时，客户端收到确定的 `Error::NoEntry`，关闭旧句柄后从控制端点接收新实例的降权 `Sender` 能力继续工作，而独立审计服务无需重启。
 
-同一套最小服务栈还包含独立审计服务 `kernel/users/audit_service.rs`。初始化任务创建第三个端点，给审计服务接收能力、给 KV 服务槽 2 和客户端槽 3 只发送能力。KV 服务处理每个请求时先通过 `AuditClient::record` 同步调用审计服务，成功后才修改 KV 表并回复原调用者；审计服务保持自己的计数，不知道 KV 的内部状态。客户端在关闭 KV 后用 `AuditClient::count` 检查确实发生过记录，再调用 `shutdown` 并关闭句柄。KV 被杀死并替换时审计服务仍然存活；新 KV 实例必须重新获得审计能力才能工作。这验证了“客户端 → KV 服务 → 审计服务”的三层同步 IPC，而不只是一个服务自说自话。
+### 2.2 Untyped 内存配额服务（`mem_service.rs`）
+- `init` 向 `mem_service` 授予 `KIND_UNTYPED` 能力；服务按客户端配额执行 `Untyped::retype_frame()` 并经 `SYS_CAP_SEND_TAGGED` 发放页帧，超出配额拒绝，撤销后完整归还物理页与记账计数。
 
-可观察输出包括：
+### 2.3 跨地址空间零拷贝共享内存与 32 KiB 共享环
+- **单帧零拷贝**（`blob_service.rs` / `blob_client.rs`）：客户端经 `sdk::mem::Frame` 分配并派生读写帧传给服务，双方在独立 AS 原地读写并校验，无内核数据拷贝，结束后 `Frame::donate` 归还复用池。
+- **多帧大块零拷贝流**（`ring_service.rs` / `ring_client.rs`）：基于 `sdk::ring::RingControl` 映射 1 控制页 + 4 数据页（16 KiB 环形窗口），配合 `Notification` 门铃（`DOORBELL_DATA` / `DOORBELL_SPACE`）在两个独立 AS 间无锁流式传输 32 KiB 数据并全字节校验。
 
-```text
-aista: kv-sdk-client-ok
-kv_client: in-flight result=no-entry
-aista: kv-sdk-client-recovered
-init: U-mode KV service, typed SDK client, in-flight death and capability recovery passed
-```
+### 2.4 服务注册表与持久 UART RPC 服务
+- **Service Registry**（`registry_service.rs`）：维护用户态名称→端点发送能力表，支持服务注册、新实例替换旧注册项以及按名称查询并返回派生 `RIGHT_SEND` 能力。
+- **持久 UART 服务**（`uart_service.rs`）与**无特权客户端**（`service_client.rs`）：`uart_service` 持 16550 MMIO + PLIC IRQ10 能力并向注册表注册；普通 `service_client` 仅持注册表只发送能力，查询获得 UART 服务发送句柄后即可输出串口消息，全程不接触 MMIO 或物理地址。
 
-## 服务死亡与恢复
+### 2.5 纯 U-mode ELF64 加载器与 VirtIO-BLK DMA 驱动
+- **ELF64 加载器**（`elf_loader.rs` + `kernel/user-elf.ld` + `elf_demo.rs`）：在 U-mode 校验 ELF64 魔数、解析 `PT_LOAD` 程序头、按段权限强制 W^X 映射 `.text`/`.rodata`/`.data` 并清零 `.bss` 后启动任务。
+- **VirtIO-BLK DMA 块设备驱动**（`virtio_blk_driver.rs`）：完全运行在 U-mode，使用 MMIO 能力探测 VirtIO-MMIO v2 设备、经 `SYS_FRAME_DMA_ADDR` 获取 Virtqueue 与数据帧 DMA 物理地址，完成真实 512B 扇区写入、读回校验与 PLIC 中断确认。
 
-1. 旧服务从端点移走一个调用后通过通知告知 `init`，随后故意阻塞且不回复。
-2. `init` 杀死旧服务；内核移除其 Reply 能力并唤醒调用者，调用返回 `Error::NoEntry`，而不是被误报为键不存在。
-3. 客户端消费并关闭旧服务句柄，丢弃旧对象引用。键值状态只属于旧实例。
-4. `init` 在旧实例消失后创建新端点和新服务；通过客户端此前收到的控制端点，把新实例的只发送能力作为消息附件交给客户端。
-5. 同一客户端进程校验新实例为空、继续读写、正常请求关闭，最后以 0 退出。
+## 3. 编写一个新服务的最小步骤
 
-`SYS_CAP_SEND` 只能移动叶子能力，因此控制端点和新端点发送能力都必须从父能力降权派生。恢复协议的能力更换发生在用户态；内核不保存服务名、实例表或重启策略。
+1. 在 `kernel/users/<your_service>.rs` 中引入 `#[path = "aista_sdk.rs"] mod sdk;` 并导出 `#[no_mangle] pub extern "C" fn service_main(arg: usize) -> !`。
+2. 从约定初始能力槽包装 `Receiver` / `Server` / `Notification` / `Untyped` / `AddressSpace`；或通过 `registry_service` 注册自身只发句柄供客户端按名发现。
+3. 在服务循环中调用 `Server::receive()` 取得 `(Message, Reply)`，校验协议魔数/版本/字段边界；如需调用下游服务，保留一次性 `Reply` 待下游返回后再 `Reply::send()`（不可先回复再改状态）。
+4. 客户端仅接收降权后的 `Sender` 并封装为类型化客户端结构体，不在业务代码中出现裸句柄或 `ecall`。
+5. 在 `kernel/build-standalone.sh` 的镜像列表中添加构建项，并在 `kernel/users/init.rs` 中（或经 `elf_loader.rs`）装载、授权并启动；在回归脚本中添加对应断言。
 
-## 编写一个新服务的最小步骤
+## 4. 契约与边界说明
 
-1. 在新文件中引入 `aista_sdk.rs`，导出 `service_main(arg)`；从约定的能力槽包装 `Receiver` 和 `Server`。
-2. 用 `Server::receive()` 取得 `(Message, Reply)`，解析请求，检查长度/协议版本/域范围，再调用 `Reply::send()`。不要先回复再等待其他服务；跨服务组合应由上层状态机或独立任务编排。
-   需要下游协作时，服务可以保留尚未使用的一次性 `Reply`，先完成下游同步调用并得到结果，再回复原始调用者。KV 到审计的路径就是这种组合；但 Reply 发送后即消耗，不能再用它查询下游或再次回复。
-3. 普通客户端只接收 `Sender` 能力并构造 `Client`；把请求编码和重试放在自己的服务模块，不把裸句柄暴露给调用者。
-4. 在 `kernel/build-standalone.sh` 的镜像列表加入程序；在 `kernel/users/init.rs` 中通过 `load_task`/`load_into`、`CAP_GRANT` 和 `TASK_START` 装载并授权。不要将 ELF 解析或业务逻辑移到内核。
-5. 在 `kernel/test-qemu.sh` 加自动断言与预期退出计数。加载镜像必须是可执行的用户 ELF 原始映像，并导出 `service_main` 入口。
-
-## 零拷贝共享内存（`sdk::mem`）
-
-`AddressSpace` 包装带 `MAP|UNMAP|PROTECT` 的 AS 能力；`Frame` 包装物理页帧能力，不暴露 PPN。`Frame::allocate(&authority)` 需要授权中的 `ALLOC_FRAME`，`derive(rights)` 可降权或生成独立句柄，`map/protect/unmap` 将权限操作交给内核并同步完成 TLB shootdown。`Cap::send_to` / `Frame::send_to` 将单个叶子能力作为端点消息传递，成功时消耗调用方句柄，失败时原样返回句柄供重试或关闭；`Receiver::receive_cap` 在空队列时返回 `TryAgain`，可让出后重试。`Frame::donate` 仅在无别名且无活动映射时归还内核页帧池，否则返回 `Busy` 并把所有权退回调用者。
-
-`kernel/users/blob_client.rs` 与 `blob_service.rs` 是完整例子：`init` 只给客户端帧分配权、自己的 AS 能力、端点发送能力；给服务接收能力、自己的 AS 能力。客户端分配并映射一页、写 64 字节模式、派生读写 frame 并发送给服务；服务收到后在**自己的地址空间**映射同一物理页，原地校验、写确认标记、解除映射并关闭派生句柄。客户端同步 call 返回后从原有映射直接读取服务写入的标记（回复只带校验和，不携带数据），随后解除自己的映射并把原始 frame 归还页帧池。两次跨地址空间写入均无内核数据拷贝；权限和撤销仍由 Frame/AS 能力决定。普通串口中的 `aista: blob-sdk-zero-copy-ok` 是此路径成功的标记。
-
-## 明确边界
-
-KV 存储是固定 8 项、单服务串行的内存策略示例，不含持久化、并发锁或大消息；大块数据当前通过 `sdk::mem` 的独立共享帧服务示例验证，尚未并入 KV 或自描述大消息协议。SDK 尚无文档生成、SemVer/稳定 ABI 保证、独立 crate、跨进程 `Box`/集合运行时。它是 G5 的可运行最小增量，不表示 G5 的驱动服务、服务发现、端到端共享资源和完整发布文档已经完成。
+- **ABI 稳定基线**：所有 49 个 syscall、9 个错误码、22 个权限位与 128B `AccountingInfo` 在 `ABI_VERSION = 0x0001_0000` 冻结并由 `scripts/check-abi.py` 自动化防漂移校验。
+- **有意保持的轻量化边界**：SDK 刻意保持 `no_std` 零堆分配（不依赖 `alloc`/`std` 或独立 Cargo crate 分发）；内联同步消息上限 32B/2 能力，大于 32B 的流式数据统一使用 `sdk::mem` 与 `sdk::ring` 零拷贝共享帧通道。
